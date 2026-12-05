@@ -3718,6 +3718,7 @@ dependencies = [
  "dirs",
  "eframe",
  "egui_extras",
+ "memmap2",
  "midly",
  "realfft",
  "rfd",

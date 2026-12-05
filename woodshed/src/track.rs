@@ -99,6 +99,23 @@ fn decode_with_ffmpeg(path: &Path, progress: &AtomicU32) -> Result<(u32, Vec<f32
     Ok((sample_rate, samples[..samples.len() / 2 * 2].to_vec()))
 }
 
+/// Stereo audio that can be read a frame at a time.
+pub trait Frames {
+    fn frames(&self) -> usize;
+    /// One stereo frame; silence outside the audio.
+    fn stereo(&self, frame: i64) -> [f32; 2];
+}
+
+impl Frames for Track {
+    fn frames(&self) -> usize {
+        Track::frames(self)
+    }
+
+    fn stereo(&self, frame: i64) -> [f32; 2] {
+        Track::stereo(self, frame)
+    }
+}
+
 pub struct Track {
     pub path: PathBuf,
     pub name: String,

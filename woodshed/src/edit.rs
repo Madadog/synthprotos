@@ -1,8 +1,13 @@
 //! Edit mode: the multitrack timeline, the mixer and the inspector of a
-//! project. Whatever is changed here is mixed down again once the pointer
-//! is let go, and the result is what plays (and what play mode shows).
+//! project. The project plays through a live mixer in the audio engine,
+//! which is given every change as it is made; the mixdown that play mode
+//! shows is made again in the background when things have settled. Slow
+//! work (reading files, processing, freezing, saving takes) runs on other
+//! threads and is applied here when done.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use eframe::egui::{
@@ -15,7 +20,7 @@ use crate::app::{format_time, slider, App, Mode, ACCENT, BOOKMARK, LOOP};
 use crate::effects::{db_to_gain, Effect};
 use crate::mix;
 use crate::project::{self, Clip, FadeShape, Output, Pool, Process, Project, Slot, Strip, TrackKind};
-use crate::record::Recorder;
+use crate::record::{self, Channels, Input, Recorder};
 use crate::session::{Channel, LoopMode};
 use crate::track::Track;
 
@@ -50,9 +55,19 @@ enum Grab {
 }
 
 struct Recording {
-    recorder: Recorder,
-    track: u64,
+    /// One recorder per input device in use.
+    recorders: Vec<Recorder>,
+    /// Each track being recorded to: the recorder it takes from, and which channels.
+    tracks: Vec<(u64, usize, Channels)>,
     start: f64,
+}
+
+/// What a background job hands back: the change to make with its result.
+type Done = Box<dyn FnOnce(&mut Editing) -> Result<(), String> + Send>;
+
+struct Task {
+    label: String,
+    rx: Receiver<Done>,
 }
 
 /// An open project and everything edit mode keeps about it.
@@ -60,11 +75,31 @@ pub struct Editing {
     pub project: Project,
     pub path: PathBuf,
     pub pool: Pool,
-    cache: mix::Cache,
-    /// The project as last mixed down and saved.
+    /// The project as last saved, and the top of the undo history.
+    settled: Project,
+    /// The project as last mixed down.
     mixed: Project,
+    /// The project the audio engine's live mixer was built from.
+    pushed: Option<Project>,
+    /// The pool has changed since then.
+    repush: bool,
+    /// When the project last changed, by the interface's clock.
+    changed_at: f64,
     /// A mixdown being made in the background.
-    mixing: Option<std::sync::mpsc::Receiver<(Track, Peaks, mix::Cache)>>,
+    mixing: Option<Receiver<(Track, Peaks)>>,
+    /// Work going on in the background.
+    tasks: Vec<Task>,
+    /// Each channel's level, as the live mixer reports it and as shown.
+    levels: Vec<(u64, f32)>,
+    meters: HashMap<u64, f32>,
+    /// How far down the track list is scrolled.
+    scroll: f32,
+    /// The audio inputs there are, once asked for.
+    inputs: Option<Vec<Input>>,
+    scanning: bool,
+    /// The files in use when unused ones were last cleaned up.
+    kept: Option<Vec<PathBuf>>,
+    prefetched: Option<f64>,
     /// Play mode's spectrogram is of an older mixdown.
     pub stale: bool,
     undo: Vec<Project>,
@@ -84,15 +119,26 @@ pub struct Editing {
 }
 
 impl Editing {
-    pub fn new(project: Project, pool: Pool, cache: mix::Cache, path: PathBuf) -> Editing {
+    pub fn new(project: Project, pool: Pool, path: PathBuf) -> Editing {
         Editing {
+            settled: project.clone(),
             mixed: project.clone(),
+            pushed: None,
+            repush: false,
+            changed_at: 0.0,
             project,
             path,
             pool,
-            cache,
             stale: false,
             mixing: None,
+            tasks: Vec::new(),
+            levels: Vec::new(),
+            meters: HashMap::new(),
+            scroll: 0.0,
+            inputs: None,
+            scanning: false,
+            kept: None,
+            prefetched: None,
             undo: Vec::new(),
             redo: Vec::new(),
             stepped: false,
@@ -113,7 +159,101 @@ impl Editing {
 
     /// Where the playhead is while recording, which can run past the end of the mix.
     pub fn recording_position(&self) -> Option<f64> {
-        self.recording.as_ref().map(|r| r.start + r.recorder.seconds())
+        self.recording.as_ref().map(|r| r.start + r.recorders[0].seconds())
+    }
+
+    /// Whether the mixdown play mode shows is behind the project.
+    pub fn mixdown_pending(&self) -> bool {
+        self.mixing.is_some() || self.project != self.mixed
+    }
+
+    /// What is going on in the background, for the toolbar.
+    pub fn working(&self) -> Option<String> {
+        match &self.tasks[..] {
+            [] => None,
+            [task] => Some(format!("{}…", task.label)),
+            [task, rest @ ..] => Some(format!("{}… (+{})", task.label, rest.len())),
+        }
+    }
+
+    /// Run `work` on another thread; what it returns is applied to the
+    /// project when it is done.
+    fn spawn(&mut self, label: impl Into<String>, work: impl FnOnce() -> Done + Send + 'static) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        self.tasks.push(Task { label: label.into(), rx });
+    }
+
+    /// Apply the results of background work that has finished (all of it,
+    /// waiting, if `wait`). Returns what went wrong.
+    fn collect(&mut self, wait: bool) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut i = 0;
+        while i < self.tasks.len() {
+            let result = if wait { self.tasks[i].rx.recv().map_err(|_| TryRecvError::Disconnected) } else { self.tasks[i].rx.try_recv() };
+            let done = match result {
+                Err(TryRecvError::Empty) => {
+                    i += 1;
+                    continue;
+                }
+                Ok(done) => done(self),
+                Err(TryRecvError::Disconnected) => Err(format!("{} stopped unexpectedly", self.tasks[i].label)),
+            };
+            self.tasks.remove(i);
+            self.repush = true;
+            problems.extend(done.err());
+        }
+        problems
+    }
+
+    /// Finish what is under way and save, before the project is let go of.
+    pub fn close(&mut self) -> Result<(), String> {
+        let problems = self.collect(true);
+        self.project.save(&self.path)?;
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+    }
+
+    /// Have the system read in the streamed audio that is about to play.
+    fn prefetch(&self, pos: f64, seconds: f64) {
+        let sr = self.project.sample_rate as f64;
+        for lane in &self.project.tracks {
+            if let Some(source) = lane.frozen.as_deref().and_then(|p| self.pool.get(p)) {
+                source.audio.prefetch((pos * sr) as i64, (seconds * sr) as usize);
+                continue;
+            }
+            for clip in lane.clips.iter().filter(|c| c.start < pos + seconds && c.end() > pos) {
+                if let Some(source) = self.pool.get(&clip.source) {
+                    let from = (pos - clip.start).max(0.0) + clip.offset;
+                    source.audio.prefetch((from * sr) as i64, (seconds * sr) as usize);
+                }
+            }
+        }
+    }
+
+    /// Delete the audio files in the project's media folder that nothing
+    /// uses: neither the project nor any state undo or redo can reach.
+    fn clean_media(&mut self) {
+        let states = [&self.project, &self.settled, &self.mixed].into_iter().chain(&self.undo).chain(&self.redo);
+        let mut kept: Vec<PathBuf> = states.flat_map(|p| p.sources()).collect();
+        kept.sort();
+        kept.dedup();
+        if self.kept.as_ref() == Some(&kept) {
+            return;
+        }
+        self.pool.retain(|path| kept.binary_search_by(|k| k.as_path().cmp(path)).is_ok());
+        let copies: Vec<PathBuf> = self.pool.sources().filter_map(|(_, s)| s.copy.clone()).collect();
+        for dir in [project::media_dir(&self.path), project::cache_dir(&self.path)] {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for file in entries.flatten().map(|e| e.path()) {
+                let ours = file.is_file() && file.extension().is_some_and(|e| e == "wav" || e == "part");
+                if ours && kept.binary_search(&file).is_err() && !copies.contains(&file) {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+        }
+        self.kept = Some(kept);
     }
 
     /// How far the timeline can be scrolled: some way past the last clip.
@@ -161,31 +301,43 @@ impl Editing {
 
     /// Put files on the timeline as clips: the first on `track` (or a new
     /// one of the right kind), each of the others on a track of its own.
-    fn add_files(&mut self, files: &[PathBuf], mut track: Option<u64>, start: f64, font: Option<&Arc<rustysynth::SoundFont>>) -> Result<(), String> {
-        let mut problems = Vec::new();
-        for file in files {
-            let source = match self.pool.load(file, font) {
-                Ok(source) => source,
-                Err(e) => {
-                    problems.push(format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy()));
-                    continue;
+    /// The files are read in the background, several at a time.
+    fn add_files(&mut self, files: Vec<PathBuf>, track: Option<u64>, start: f64, font: Option<Arc<rustysynth::SoundFont>>) {
+        let mut fresh: Vec<PathBuf> = files.iter().filter(|f| self.pool.get(f).is_none()).cloned().collect();
+        fresh.sort();
+        fresh.dedup();
+        let loader = self.pool.loader();
+        let label = if files.len() == 1 { "Importing a file".to_owned() } else { format!("Importing {} files", files.len()) };
+        self.spawn(label, move || {
+            let opened = loader.open_all(&fresh, font.as_ref(), &|_| {});
+            Box::new(move |edit: &mut Editing| {
+                let mut problems = Vec::new();
+                for (file, result) in fresh.iter().zip(opened) {
+                    match result {
+                        Ok(source) => edit.pool.put(file, source),
+                        Err(e) => problems.push(format!("{}: {e}", file.file_name().unwrap_or_default().to_string_lossy())),
+                    }
                 }
-            };
-            let (length, kind) = (source.audio.duration(), if source.notes.is_some() { TrackKind::Midi } else { TrackKind::Audio });
-            let fits = |id: &u64| self.project.track(*id).is_some_and(|t| t.kind == kind && t.frozen.is_none());
-            let target = match track.take().filter(fits) {
-                Some(id) => id,
-                None => {
-                    let id = self.project.add_track(kind);
-                    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.project.track_mut(id).unwrap().strip.name = name;
-                    id
+                let mut track = track;
+                for file in &files {
+                    let Some(source) = edit.pool.get(file) else { continue };
+                    let (length, kind) = (source.audio.duration(), if source.notes.is_some() { TrackKind::Midi } else { TrackKind::Audio });
+                    let fits = |id: &u64| edit.project.track(*id).is_some_and(|t| t.kind == kind && t.frozen.is_none());
+                    let target = match track.take().filter(fits) {
+                        Some(id) => id,
+                        None => {
+                            let id = edit.project.add_track(kind);
+                            let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                            edit.project.track_mut(id).unwrap().strip.name = name;
+                            id
+                        }
+                    };
+                    edit.selected_clip = edit.project.add_clip(target, file, start, length);
+                    edit.selected = Selected::Track(target);
                 }
-            };
-            self.selected_clip = self.project.add_clip(target, file, start, length);
-            self.selected = Selected::Track(target);
-        }
-        if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+                if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+            })
+        });
     }
 }
 
@@ -270,16 +422,25 @@ impl App {
         }
     }
 
-    /// Mix the project down again if it has changed, and save it. Left
-    /// until the pointer is idle, so a drag is one change (and one undo
-    /// step). The mixing runs in the background; what is playing is
-    /// swapped for the new mixdown when it is ready.
+    /// Keep everything that follows from the project up to date with it:
+    /// the live mixer at once; the undo history and the saved file when
+    /// the pointer is idle (so a drag is one step); the mixdown, in the
+    /// background, when play mode needs it or nothing is playing.
     pub fn settle_project(&mut self, ctx: &egui::Context) {
         let idle = !ctx.egui_is_using_pointer() && !ctx.text_edit_focused();
-        let Some(edit) = self.edit.as_mut() else { return };
-        if let Some((track, peaks, cache)) = edit.mixing.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        let now = ctx.input(|i| i.time);
+        let (mode, pos, playing, clean) = (self.mode, self.pos, self.playing, self.settings.clean_media);
+        let Some(edit) = self.edit.as_mut() else {
+            let mut engine = self.engine.lock().unwrap();
+            engine.set_live_on(false);
+            let old = engine.set_live(None);
+            drop(engine);
+            drop(old);
+            return;
+        };
+        let mut problems = edit.collect(false);
+        if let Some((track, peaks)) = edit.mixing.as_ref().and_then(|rx| rx.try_recv().ok()) {
             edit.mixing = None;
-            edit.cache = cache;
             edit.stale = true;
             if let Some(loaded) = self.loaded.as_mut() {
                 let track = Arc::new(track);
@@ -287,29 +448,74 @@ impl App {
                 loaded.peaks = Arc::new(peaks);
                 loaded.track = track;
             }
-            self.clamp_view();
         }
-        let Some(edit) = self.edit.as_mut().filter(|e| idle && e.mixing.is_none() && e.project != e.mixed) else { return };
-        let before = std::mem::replace(&mut edit.mixed, edit.project.clone());
-        // Undo and redo move through the history themselves; anything else is a new step.
-        if !std::mem::take(&mut edit.stepped) {
-            edit.undo.push(before);
-            edit.redo.clear();
+
+        // The live mixer hears of every change straight away.
+        let changed = edit.pushed.as_ref() != Some(&edit.project);
+        let live = (changed || edit.repush).then(|| mix::Live::build(&edit.project, &edit.pool, edit.pushed.as_ref()));
+        let live_playing;
+        {
+            let mut engine = self.engine.lock().unwrap();
+            engine.set_live_on(mode == Mode::Edit);
+            let old = live.map(|live| engine.set_live(Some(live)));
+            engine.live_levels(&mut edit.levels);
+            live_playing = engine.live_active() && engine.is_playing();
+            drop(engine);
+            // The old mixer is disposed of here, not while the audio thread waits.
+            drop(old);
         }
-        let (project, pool, mut cache, path) = (edit.project.clone(), edit.pool.clone(), edit.cache.clone(), edit.path.clone());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let samples = mix::render(&project, &pool, &mut cache);
-            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let track = Track { path, name, sample_rate: project.sample_rate, samples };
-            let peaks = Peaks::build(&track);
-            let _ = tx.send((track, peaks, cache)).map(|_| ctx.request_repaint());
-        });
-        edit.mixing = Some(rx);
-        if let Err(e) = edit.project.save(&edit.path) {
-            self.error = Some(e);
+        if changed {
+            edit.pushed = Some(edit.project.clone());
+            edit.changed_at = now;
         }
+        edit.repush = false;
+        edit.meters.values_mut().for_each(|m| *m *= 0.86);
+        for (id, level) in &edit.levels {
+            let meter = edit.meters.entry(*id).or_default();
+            *meter = meter.max(*level);
+        }
+        if live_playing && edit.prefetched.is_none_or(|at| (pos - at).abs() > 2.0) {
+            edit.prefetch(pos, 6.0);
+            edit.prefetched = Some(pos);
+        }
+
+        if idle && edit.project != edit.settled {
+            let before = std::mem::replace(&mut edit.settled, edit.project.clone());
+            // Undo and redo move through the history themselves; anything else is a new step.
+            if !std::mem::take(&mut edit.stepped) {
+                edit.undo.push(before);
+                edit.redo.clear();
+            }
+            problems.extend(edit.project.save(&edit.path).err());
+        }
+
+        // Play mode shows the mixdown, and other speeds play it, so there
+        // it is wanted at once; while editing, it waits for a quiet moment.
+        let wanted = mode == Mode::Play || (!live_playing && (!playing || now - edit.changed_at > 0.5));
+        if idle && wanted && edit.mixing.is_none() && edit.project != edit.mixed && (mode == Mode::Play || now - edit.changed_at > 0.5) {
+            edit.mixed = edit.project.clone();
+            let (project, pool, path) = (edit.project.clone(), edit.pool.clone(), edit.path.clone());
+            let (tx, rx) = channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let samples = mix::render(&project, &pool);
+                let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let track = Track { path, name, sample_rate: project.sample_rate, samples };
+                let peaks = Peaks::build(&track);
+                let _ = tx.send((track, peaks)).map(|_| ctx.request_repaint());
+            });
+            edit.mixing = Some(rx);
+        }
+        if clean && idle && edit.tasks.is_empty() && edit.recording.is_none() && edit.project == edit.settled {
+            edit.clean_media();
+        }
+        if !edit.tasks.is_empty() || edit.mixdown_pending() || edit.meters.values().any(|m| *m > 1e-4) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if !problems.is_empty() {
+            self.error = Some(problems.join("; "));
+        }
+        self.clamp_view();
     }
 
     pub fn toggle_recording(&mut self) {
@@ -318,18 +524,31 @@ impl App {
         }
         let start = self.pos;
         let Some(edit) = self.edit.as_mut() else { return };
-        // Record to the armed track, else the selected one, else a new one.
-        let usable = |id: u64| edit.project.track(id).is_some_and(|t| t.kind == TrackKind::Audio && t.frozen.is_none());
-        let armed = edit.project.tracks.iter().find(|t| t.armed && usable(t.id)).map(|t| t.id);
-        let track = match armed.or(edit.selected_track().filter(|id| usable(*id))) {
-            Some(id) => id,
-            None => edit.project.add_track(TrackKind::Audio),
-        };
-        match Recorder::start() {
-            Ok(recorder) => {
-                edit.project.track_mut(track).unwrap().armed = true;
-                edit.selected = Selected::Track(track);
-                edit.recording = Some(Recording { recorder, track, start });
+        // Record to every armed track; with none, the selected one, else a new one.
+        let usable = |t: &project::Lane| t.kind == TrackKind::Audio && t.frozen.is_none();
+        let mut targets: Vec<u64> = edit.project.tracks.iter().filter(|t| t.armed && usable(t)).map(|t| t.id).collect();
+        if targets.is_empty() {
+            let selected = edit.selected_track().filter(|id| edit.project.track(*id).is_some_and(usable));
+            let id = selected.unwrap_or_else(|| edit.project.add_track(TrackKind::Audio));
+            edit.project.track_mut(id).unwrap().armed = true;
+            edit.selected = Selected::Track(id);
+            targets.push(id);
+        }
+        // One recorder for each input device the tracks ask for.
+        let mut devices: Vec<Option<String>> = Vec::new();
+        let mut tracks = Vec::new();
+        for id in targets {
+            let lane = edit.project.track(id).unwrap();
+            let index = devices.iter().position(|d| *d == lane.input).unwrap_or_else(|| {
+                devices.push(lane.input.clone());
+                devices.len() - 1
+            });
+            tracks.push((id, index, lane.input_channels));
+        }
+        let recorders: Result<Vec<Recorder>, String> = devices.iter().map(|d| Recorder::start(d.as_deref())).collect();
+        match recorders {
+            Ok(recorders) => {
+                edit.recording = Some(Recording { recorders, tracks, start });
                 self.engine.lock().unwrap().play();
             }
             Err(e) => self.error = Some(e),
@@ -339,24 +558,44 @@ impl App {
     pub fn stop_recording(&mut self) {
         let latency = self.settings.record_latency_ms as f64 / 1000.0;
         let Some(edit) = self.edit.as_mut() else { return };
-        let Some(Recording { recorder, track, start }) = edit.recording.take() else { return };
+        let Some(Recording { recorders, tracks, start }) = edit.recording.take() else { return };
         self.engine.lock().unwrap().pause();
-        let rate = recorder.sample_rate;
-        let samples = recorder.finish();
-        if samples.len() < 64 {
-            return;
+        let takes: Vec<Arc<record::Take>> = recorders.into_iter().map(|r| Arc::new(r.finish())).collect();
+        let mut problems = Vec::new();
+        for (track, index, channels) in tracks {
+            let take = takes[index].clone();
+            if take.samples.len() < 64 * take.channels.max(1) as usize {
+                continue;
+            }
+            let file = match project::new_media_path(&edit.path, "take") {
+                Ok(file) => file,
+                Err(e) => {
+                    problems.push(e);
+                    continue;
+                }
+            };
+            let loader = edit.pool.loader();
+            // Picking the channels, converting the rate and writing the
+            // file are left to another thread.
+            edit.spawn("Saving the recording", move || {
+                let samples = project::resample(&take.stereo(channels), take.sample_rate, loader.sample_rate);
+                let stored = loader.store(&file, samples);
+                Box::new(move |edit: &mut Editing| {
+                    let source = stored?;
+                    let length = source.audio.duration();
+                    edit.pool.put(&file, source);
+                    // What was played along to was heard, and so recorded, a little late.
+                    let begin = start - latency;
+                    let clip = edit.project.add_clip(track, &file, begin.max(0.0), length + begin.min(0.0)).ok_or("The track cannot take the recording")?;
+                    edit.project.clip_mut(clip).unwrap().offset = (-begin).max(0.0);
+                    edit.selected_clip = Some(clip);
+                    Ok(())
+                })
+            });
         }
-        let result = project::new_media_path(&edit.path, "take").and_then(|file| {
-            project::write_wav(&file, rate, &samples)?;
-            let length = edit.pool.insert(&file, rate, &samples, None).audio.duration();
-            // What was played along to was heard, and so recorded, a little late.
-            let begin = start - latency;
-            let clip = edit.project.add_clip(track, &file, begin.max(0.0), length + begin.min(0.0)).ok_or("The track cannot take a clip")?;
-            edit.project.clip_mut(clip).unwrap().offset = (-begin).max(0.0);
-            edit.selected_clip = Some(clip);
-            Ok(())
-        });
-        self.error = result.err();
+        if !problems.is_empty() {
+            self.error = Some(problems.join("; "));
+        }
     }
 
     /// Files dropped on the window, or chosen with "Add clip", become clips.
@@ -371,7 +610,7 @@ impl App {
             Some((id, rect, p)) => (Some(id), view_start + ((p.x - rect.left()) / rect.width()) as f64 * view_span),
             None => (edit.selected_track(), pos),
         };
-        self.error = edit.add_files(&files, track, start.max(0.0), font.as_ref()).err();
+        edit.add_files(files, track, start.max(0.0), font);
     }
 
     pub fn edit_hotkeys(&mut self, ctx: &egui::Context) {
@@ -414,13 +653,9 @@ impl App {
 
     /// The mixer: a strip per track, bus and VCA, and the master.
     pub fn mixer(&mut self, ui: &mut Ui) {
-        let pos = self.pos;
-        let master_level = self.loaded.as_ref().map_or(0.0, |l| {
-            let centre = (pos * l.track.sample_rate as f64) as i64;
-            (centre - 1200..centre + 1200).map(|i| l.track.stereo(i)).fold(0.0f32, |a, s| a.max(s[0].abs()).max(s[1].abs()))
-        });
         let Some(edit) = self.edit.as_mut() else { return };
-        let sr = edit.project.sample_rate;
+        let meters = std::mem::take(&mut edit.meters);
+        let meter = |id: u64| meters.get(&id).copied().unwrap_or(0.0);
         let mut remove = None;
         egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -430,9 +665,7 @@ impl App {
                 let mut selected = edit.selected;
                 for (index, lane) in edit.project.tracks.iter_mut().enumerate() {
                     let vca = lane.vca.and_then(|id| vcas.iter().find(|v| v.0 == id));
-                    let gain = db_to_gain(lane.strip.volume_db + vca.map_or(0.0, |v| v.2));
-                    let level = if lane.strip.mute || vca.is_some_and(|v| v.3) { 0.0 } else { edit.cache.level(lane.id, pos, sr) * gain };
-                    let id = lane.id;
+                    let (id, level) = (lane.id, meter(lane.id));
                     strip_frame(ui, selected == Selected::Track(id), track_colour(index), |ui| {
                         if strip_controls(ui, &mut lane.strip, level, true) {
                             selected = Selected::Track(id);
@@ -459,7 +692,7 @@ impl App {
                 for bus in &mut edit.project.buses {
                     let id = bus.id;
                     strip_frame(ui, selected == Selected::Bus(id), Color32::from_rgb(150, 150, 160), |ui| {
-                        if strip_controls(ui, &mut bus.strip, 0.0, true) {
+                        if strip_controls(ui, &mut bus.strip, meter(id), true) {
                             selected = Selected::Bus(id);
                         }
                         ui.weak("bus");
@@ -482,13 +715,14 @@ impl App {
                     });
                 }
                 strip_frame(ui, selected == Selected::Master, ACCENT, |ui| {
-                    if strip_controls(ui, &mut edit.project.master, master_level, false) {
+                    if strip_controls(ui, &mut edit.project.master, meter(mix::MASTER), false) {
                         selected = Selected::Master;
                     }
                 });
                 edit.selected = selected;
             });
         });
+        edit.meters = meters;
         match remove {
             Some(Selected::Bus(id)) => edit.project.remove_bus(id),
             Some(Selected::Track(id)) => edit.project.remove_vca(id),
@@ -515,9 +749,19 @@ impl App {
                     ui.weak("This track is frozen: unfreeze it (F on the track) to change its clips.");
                 }
                 Some(id) => {
-                    let source_length = edit.project.clip(id).and_then(|(_, c)| edit.pool.get(&c.source)).map_or(0.0, |s| s.audio.duration());
+                    let source = edit.project.clip(id).and_then(|(_, c)| edit.pool.get(&c.source));
+                    let source_length = source.map_or(0.0, |s| s.audio.duration());
+                    let held = source.map(|s| match (s.audio.is_streamed(), &s.copy) {
+                        (true, None) => "streamed from its file",
+                        (true, Some(_)) => "streamed from a converted copy",
+                        (false, _) => "held in memory",
+                    });
                     let clip = edit.project.clip_mut(id).unwrap();
                     ui.add(egui::TextEdit::singleline(&mut clip.name).desired_width(f32::INFINITY));
+                    if let Some(held) = held {
+                        let file = clip.source.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        ui.add(egui::Label::new(RichText::new(format!("{file} — {held}")).small().weak()).truncate()).on_hover_text(clip.source.display().to_string());
+                    }
                     ui.horizontal(|ui| {
                         ui.label("starts");
                         ui.add(egui::DragValue::new(&mut clip.start).speed(0.01).range(0.0..=36000.0).suffix(" s").fixed_decimals(3));
@@ -573,9 +817,75 @@ impl App {
                             process = Some(Process::Effect(edit.in_place));
                         }
                         if let Some(process) = process {
-                            error = project::process_clip(&mut edit.project, &mut edit.pool, &edit.path, id, process).err();
+                            match project::process_clip(&edit.project, &edit.pool, &edit.path, id, process) {
+                                Err(e) => error = Some(e),
+                                Ok(job) => edit.spawn("Processing the clip", move || {
+                                    let made = job();
+                                    Box::new(move |edit: &mut Editing| {
+                                        let (file, source) = made?;
+                                        project::repoint(&mut edit.project, &mut edit.pool, id, file, source)
+                                    })
+                                }),
+                            }
                         }
                     });
+                }
+            }
+            if let Some(id) = edit.selected_track().filter(|id| edit.project.track(*id).is_some_and(|t| t.kind == TrackKind::Audio)) {
+                ui.separator();
+                ui.label(RichText::new("Track input").size(15.0).strong());
+                if edit.inputs.is_none() && !edit.scanning {
+                    edit.scanning = true;
+                    edit.spawn("Looking for audio inputs", || {
+                        let found = record::inputs();
+                        Box::new(move |edit: &mut Editing| {
+                            (edit.inputs, edit.scanning) = (Some(found), false);
+                            Ok(())
+                        })
+                    });
+                }
+                let inputs = edit.inputs.clone().unwrap_or_default();
+                let lane = edit.project.track_mut(id).unwrap();
+                let device = inputs.iter().find(|i| match &lane.input {
+                    Some(name) => i.name == *name,
+                    None => i.default,
+                });
+                let absent = lane.input.clone().filter(|_| device.is_none());
+                ui.horizontal(|ui| {
+                    let shown = match (&lane.input, &absent) {
+                        (None, _) => "Default input".to_owned(),
+                        (Some(name), None) => name.clone(),
+                        (Some(name), Some(_)) => format!("{name} (not connected)"),
+                    };
+                    egui::ComboBox::from_id_salt("track-input").width((ui.available_width() - 70.0).max(80.0)).selected_text(shown).show_ui(ui, |ui| {
+                        let default = inputs.iter().find(|i| i.default).map_or("Default input".to_owned(), |i| format!("Default input ({})", i.name));
+                        ui.selectable_value(&mut lane.input, None, default);
+                        for input in &inputs {
+                            let label = format!("{} — {} ch", input.name, input.channels);
+                            ui.selectable_value(&mut lane.input, Some(input.name.clone()), label);
+                        }
+                    });
+                    if ui.small_button("Rescan").on_hover_text("Look again for audio inputs").clicked() {
+                        edit.inputs = None;
+                    }
+                });
+                let lane = edit.project.track_mut(id).unwrap();
+                // A device that cannot be asked is taken to have two channels.
+                let channels = device.map_or(2, |d| d.channels).max(1);
+                ui.horizontal(|ui| {
+                    ui.label("channels");
+                    egui::ComboBox::from_id_salt("track-channels").selected_text(lane.input_channels.label()).show_ui(ui, |ui| {
+                        for choice in Channels::choices(channels) {
+                            ui.selectable_value(&mut lane.input_channels, choice, choice.label());
+                        }
+                    });
+                    toggle(ui, &mut lane.armed, "R", RECORD, "Arm: recording goes to this track. Every armed track records at once, each from its own input");
+                });
+                if !lane.input_channels.fits(channels) && device.is_some() {
+                    ui.weak("This input does not have those channels; its first ones will be recorded.");
+                }
+                if edit.inputs.as_ref().is_some_and(|i| i.is_empty()) {
+                    ui.weak("No audio inputs were found.");
                 }
             }
             ui.separator();
@@ -655,14 +965,22 @@ impl App {
         let t_of = move |x: f32| start + ((x - lanes_x.min) / lanes_x.span()) as f64 * span;
         let per_point = span / lanes_x.span() as f64;
 
-        // Zooming and sideways scrolling, anywhere over the timeline.
-        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| full.contains(*p) && p.x >= lanes_x.min) {
-            let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta() as f64));
-            if zoom != 1.0 {
+        // The wheel scrolls what it is over: the list of tracks over their
+        // headers, the timeline over the ruler and the lanes (where Shift
+        // scrolls the tracks instead). Ctrl+wheel zooms the timeline.
+        let mut scroll_tracks = 0.0;
+        if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| full.contains(*p)) {
+            let (scroll, zoom, shift) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta() as f64, i.modifiers.shift));
+            // (Shift turns the wheel sideways before it gets here.)
+            let amount = scroll.x + scroll.y;
+            let over_timeline = p.x >= lanes_x.min;
+            if over_timeline && zoom != 1.0 {
                 self.zoom_time(1.0 / zoom, t_of(p.x));
             }
-            if scroll.x != 0.0 {
-                self.view.start -= scroll.x as f64 * per_point;
+            if !over_timeline || (shift && p.y > full.top() + RULER_HEIGHT) {
+                scroll_tracks = amount;
+            } else if amount != 0.0 {
+                self.view.start -= amount as f64 * per_point;
                 self.last_pan = now;
                 self.clamp_view();
             }
@@ -703,7 +1021,7 @@ impl App {
         let body = Rect::from_min_max(pos2(full.left(), ruler.bottom()), full.max);
         let (pos, selection) = (self.pos, self.session.selection);
         let mut edit = self.edit.take().unwrap();
-        let recording = edit.recording.as_ref().map(|r| (r.track, r.start, r.recorder.seconds()));
+        let recording = edit.recording.as_ref().map(|r| (r.tracks.iter().map(|t| t.0).collect::<Vec<u64>>(), r.start, r.recorders[0].seconds()));
         let mut seek = None;
         let mut new_selection = None;
         let mut pan = 0.0;
@@ -711,7 +1029,13 @@ impl App {
         let mut freeze = None;
         let mut lanes = Vec::new();
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // The wheel is dealt with above, so the area itself only has its scroll bar.
+            let source = egui::scroll_area::ScrollSource { scroll_bar: true, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false };
+            let mut area = egui::ScrollArea::vertical().auto_shrink(false).scroll_source(source);
+            if scroll_tracks != 0.0 {
+                area = area.vertical_scroll_offset((edit.scroll - scroll_tracks).max(0.0));
+            }
+            let shown = area.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for index in 0..edit.project.tracks.len() {
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_HEIGHT), Sense::hover());
@@ -741,7 +1065,7 @@ impl App {
                             toggle(ui, &mut lane.strip.mute, "M", Color32::from_rgb(230, 190, 60), "Mute");
                             toggle(ui, &mut lane.strip.solo, "S", Color32::from_rgb(110, 200, 120), "Solo");
                             if lane.kind == TrackKind::Audio {
-                                toggle(ui, &mut lane.armed, "R", RECORD, "Arm: recording goes to this track");
+                                toggle(ui, &mut lane.armed, "R", RECORD, "Arm: recording goes to this track, from the input chosen in the inspector");
                             }
                             let mut frozen = is_frozen;
                             let hint = "Freeze: render the clips and effects to a file that is played instead, \
@@ -900,7 +1224,7 @@ impl App {
                                     for i in 0..visible.width().ceil() as usize {
                                         let x = visible.left() + i as f32;
                                         let (t0, t1) = (t_of(x) - clip.start, t_of(x + 1.0) - clip.start);
-                                        let (lo, hi) = source.peaks.range(&source.audio, Channel::Mix, (t0 + clip.offset) * sr, (t1 + clip.offset) * sr);
+                                        let (lo, hi) = source.peaks.range(&*source.audio, Channel::Mix, (t0 + clip.offset) * sr, (t1 + clip.offset) * sr);
                                         let g = gain * clip.fade_gain(t0.max(0.0));
                                         let (lo, hi) = ((lo * g).clamp(-1.0, 1.0), (hi * g).clamp(-1.0, 1.0));
                                         inner.vline(x + 0.5, mid - hi * half..=(mid - lo * half).max(mid - hi * half + 1.0), Stroke::new(1.0, colour));
@@ -929,7 +1253,8 @@ impl App {
                         let outline = if chosen { Stroke::new(1.5, Color32::WHITE) } else { Stroke::new(1.0, colour.gamma_multiply(0.8)) };
                         painter.rect_stroke(rect, CornerRadius::same(3), outline, StrokeKind::Inside);
                     }
-                    if let Some((_, from, seconds)) = recording.filter(|r| r.0 == id) {
+                    if let Some((_, from, seconds)) = recording.as_ref().filter(|r| r.0.contains(&id)) {
+                        let (from, seconds) = (*from, *seconds);
                         let rect = Rect::from_x_y_ranges(x_of(from)..=x_of(from + seconds).max(x_of(from) + 2.0), lane_rect.shrink(2.0).y_range());
                         painter.rect_filled(rect, CornerRadius::same(3), RECORD.gamma_multiply(0.5));
                         painter.text(rect.left_top() + vec2(5.0, 2.0), Align2::LEFT_TOP, "Recording", FontId::proportional(11.0), Color32::WHITE);
@@ -946,6 +1271,7 @@ impl App {
                     });
                 });
             });
+            edit.scroll = shown.state.clamped_offset().y;
         });
         // The playhead in the ruler, over everything.
         let x = x_of(pos);
@@ -959,7 +1285,18 @@ impl App {
         }
         let mut error = None;
         match freeze {
-            Some((id, true)) => error = mix::freeze(&mut edit.project, &mut edit.pool, &edit.path, id).err(),
+            Some((id, true)) => match mix::freeze(&edit.project, &edit.pool, &edit.path, id) {
+                Err(e) => error = Some(e),
+                Ok(job) => edit.spawn("Freezing the track", move || {
+                    let made = job();
+                    Box::new(move |edit: &mut Editing| {
+                        let (file, source) = made?;
+                        edit.pool.put(&file, source);
+                        edit.project.track_mut(id).ok_or("The track to freeze is gone")?.frozen = Some(file);
+                        Ok(())
+                    })
+                }),
+            },
             Some((id, false)) => edit.project.track_mut(id).unwrap().frozen = None,
             None => {}
         }
@@ -1012,7 +1349,10 @@ impl App {
             if recording {
                 button = button.fill(RECORD);
             }
-            record = ui.add(button).on_hover_text("Record from the default input to the armed track, from the playhead (Ctrl+R)").clicked();
+            record = ui
+                .add(button)
+                .on_hover_text("Record to every armed track from the playhead, each from the input chosen for it in the inspector (Ctrl+R)")
+                .clicked();
             ui.separator();
             if ui.add_enabled(!edit.undo.is_empty(), egui::Button::new("Undo")).on_hover_text("Ctrl+Z").clicked() {
                 edit.undo();
@@ -1023,8 +1363,11 @@ impl App {
             ui.separator();
             ui.checkbox(&mut edit.snap, "Snap").on_hover_text("Clips snap to each other's edges and the playhead. Hold Alt to drag freely");
             ui.toggle_value(&mut edit.show_mixer, "Mixer").on_hover_text("Show the mixer (M)");
-            if edit.mixing.is_some() {
-                ui.weak("mixing…");
+            if let Some(working) = edit.working() {
+                ui.spinner();
+                ui.weak(working);
+            } else if edit.mixing.is_some() {
+                ui.weak("mixing down…").on_hover_text("Bringing the mixdown that play mode shows up to date. Playback here does not wait for it");
             }
             if let Some((file, why)) = edit.pool.missing.first() {
                 let text = format!("{} file(s) missing", edit.pool.missing.len());
@@ -1094,7 +1437,7 @@ fn strip_controls(ui: &mut Ui, strip: &mut Strip, level: f32, solo: bool) -> boo
     ui.horizontal(|ui| {
         ui.spacing_mut().slider_width = 86.0;
         volume_slider(ui, &mut strip.volume_db, true);
-        // A meter of the level at the playhead, on a 60 dB scale.
+        // A meter of the level being played, on a 60 dB scale.
         let (meter, _) = ui.allocate_exact_size(vec2(6.0, 86.0), Sense::hover());
         ui.painter().rect_filled(meter, CornerRadius::ZERO, Color32::from_rgb(18, 18, 22));
         let db = 20.0 * level.max(1e-6).log10();

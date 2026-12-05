@@ -225,8 +225,13 @@ impl App {
         app
     }
 
+    /// The length of what is open; of a project being edited, as it is
+    /// now rather than as last mixed down.
     pub fn duration(&self) -> f64 {
-        self.loaded.as_ref().map_or(0.0, |l| l.track.duration())
+        match (&self.edit, self.mode) {
+            (Some(edit), Mode::Edit) if self.loaded.is_some() => mix::length(&edit.project),
+            _ => self.loaded.as_ref().map_or(0.0, |l| l.track.duration()),
+        }
     }
 
     // ------------------------------------------------------------ loading
@@ -316,10 +321,10 @@ impl App {
         let progress = Arc::new(AtomicU32::new(0));
         let (tx, rx) = channel();
         let (path_buf, thread_progress, ctx) = (path.to_path_buf(), progress.clone(), ctx.clone());
-        let font = self.soundfont.clone();
+        let (font, stream) = (self.soundfont.clone(), self.settings.stream_clips);
         std::thread::spawn(move || {
             let result = if project::is_project(&path_buf) {
-                load_project(&path_buf, font.as_ref(), &thread_progress).map(|(track, edit)| (track, None, Some(edit)))
+                load_project(&path_buf, font.as_ref(), stream, &thread_progress).map(|(track, edit)| (track, None, Some(edit)))
             } else if midi::is_midi(&path_buf) {
                 midi::load(&path_buf, font.as_ref(), &thread_progress).map(|(track, song)| (track, Some((song, font.is_none())), None))
             } else {
@@ -616,7 +621,10 @@ impl App {
                 self.autoplay = false;
             }
             Ok((track, peaks, song, edit)) => {
-                self.edit = edit;
+                // The project being left finishes what it was doing first.
+                if let Some(Err(e)) = std::mem::replace(&mut self.edit, edit).map(|mut old| old.close()) {
+                    self.error = Some(e);
+                }
                 // An empty project is there to be filled in.
                 let empty = self.edit.as_ref().is_some_and(|e| e.project.tracks.is_empty());
                 self.mode = if self.edit.is_some() && (std::mem::take(&mut self.enter_edit) || empty) { Mode::Edit } else { Mode::Play };
@@ -1469,6 +1477,25 @@ impl App {
                     reset_button(ui, &mut settings.record_latency_ms, defaults.record_latency_ms);
                 });
                 ui.end_row();
+                ui.label("Project audio");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.stream_clips, "Stream clips from disk").on_hover_text(
+                        "On: clips are played straight from their files, so a project takes little memory however long it is.                          Files that are not already float WAVs at the project's sample rate are converted once, into the                          cache folder inside the project's media folder.
+Off: every file is decoded into memory.
+                         Takes effect when a project is next opened",
+                    );
+                    reset_button(ui, &mut settings.stream_clips, defaults.stream_clips);
+                });
+                ui.end_row();
+                ui.label("");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.clean_media, "Automatically clean up unused audio files (data can be lost)").on_hover_text(
+                        "Deletes audio files in a project's media folder (recordings, processed and frozen audio, converted                          copies) once nothing uses them: neither the project nor anything undo or redo can still bring back.
+                         Undo history lasts until the project is closed, so what was undone or deleted before then is gone for good",
+                    );
+                    reset_button(ui, &mut settings.clean_media, defaults.clean_media);
+                });
+                ui.end_row();
                 ui.label("When a track ends");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.auto_advance, "Play the next one in the playlist")
@@ -2190,6 +2217,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_recording();
+        if let Some(edit) = &mut self.edit {
+            let _ = edit.close();
+        }
         self.session_dirty |= self.loaded.is_some();
         self.save_session();
         self.save_settings();
@@ -2199,7 +2230,7 @@ impl eframe::App for App {
 
 /// Open a project: read it (a path that does not exist yet starts an
 /// empty one), load the audio it uses, and mix it down to a track.
-fn load_project(path: &Path, font: Option<&Arc<rustysynth::SoundFont>>, progress: &AtomicU32) -> Result<(Track, Editing), String> {
+fn load_project(path: &Path, font: Option<&Arc<rustysynth::SoundFont>>, stream: bool, progress: &AtomicU32) -> Result<(Track, Editing), String> {
     let project = if path.exists() {
         Project::load(path)?
     } else {
@@ -2207,13 +2238,12 @@ fn load_project(path: &Path, font: Option<&Arc<rustysynth::SoundFont>>, progress
         new.save(path)?;
         new
     };
-    let mut pool = Pool::new(project.sample_rate);
+    let mut pool = if stream { Pool::streaming(project.sample_rate, path) } else { Pool::new(project.sample_rate) };
     pool.load_all(&project, font, progress);
-    let mut cache = mix::Cache::default();
-    let samples = mix::render(&project, &pool, &mut cache);
+    let samples = mix::render(&project, &pool);
     let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
     let track = Track { path: path.to_path_buf(), name, sample_rate: project.sample_rate, samples };
-    Ok((track, Editing::new(project, pool, cache, path.to_path_buf())))
+    Ok((track, Editing::new(project, pool, path.to_path_buf())))
 }
 
 #[derive(Clone, Copy)]

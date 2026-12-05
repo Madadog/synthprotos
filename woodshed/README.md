@@ -99,10 +99,13 @@ what it is made of.
   selected cuts the loop selection out of the track, `Ctrl+D` duplicates,
   and `X` crossfades a clip with the ones it overlaps (equal-power or
   linear). Clips snap to each other and the playhead unless Alt is held.
-- **Recording**: `Ctrl+R` or "Record" records the default input to the armed
-  track from the playhead, while the rest plays. Takes are saved as WAV
-  files in a `.media` folder beside the project. Preferences has a latency
-  setting that moves new takes earlier.
+- **Recording**: `Ctrl+R` or "Record" records to every armed track at once
+  from the playhead, while the rest plays. Each audio track has its own
+  **input**, chosen in the inspector: which device (or the default one) and
+  which of its channels, as a stereo pair or one channel in mono, so a
+  multi-channel interface can feed several tracks in one take. Takes are
+  saved as WAV files in a `.media` folder beside the project. Preferences
+  has a latency setting that moves new takes earlier.
 - **Mixer** (`M`): a strip per track with fader, pan, mute, solo and a level
   meter; **buses** that tracks can be routed through; **VCAs** that move and
   mute a group of tracks' faders without the sound passing through them;
@@ -117,9 +120,55 @@ what it is made of.
   and shown as a small piano roll. They can be moved, trimmed, split and
   faded like audio; editing the notes themselves is still to come.
 - Every change is saved to the project file and can be undone
-  (`Ctrl+Z`, `Ctrl+Shift+Z`). The project is mixed down again in the
-  background after each change, so a fader moved during playback is heard a
-  moment later rather than at once.
+  (`Ctrl+Z`, `Ctrl+Shift+Z`).
+- **It plays in real time**: in edit mode the project is mixed as it plays,
+  so a fader, an effect setting or a moved clip is heard at once, with
+  effects' tails carrying on through the change. The mixdown that play mode
+  shows (and that other speeds and reverse play, since time-stretching
+  needs finished audio) is brought up to date in the background when
+  playback is stopped or play mode is entered.
+- **Nothing slow runs in the interface**: importing files (several are read
+  at once), in-place processing, freezing, saving takes and the mixdown
+  (tracks shared out among the processor's cores) all happen on other
+  threads, with a note in the toolbar while they do.
+- **Clips are streamed from disk** by default rather than loaded whole, so
+  a long project opens quickly and takes little memory. Float WAV files at
+  the project's sample rate (which is what Woodshed records and writes)
+  are played as they are; anything else is converted once into
+  `<project>.media/cache`. "Stream clips from disk" in Preferences turns
+  this off, to decode everything into memory instead.
+- **Cleaning up**: recordings, processed clips and frozen tracks are files,
+  and by default they are never deleted. With "Automatically clean up
+  unused audio files (data can be lost)" on in Preferences, files in the
+  project's media folder are deleted once nothing can reach them: not the
+  project, and not any step of undo or redo. The undo history lasts until
+  the project is closed, so after that what was deleted or undone is gone.
+
+### Benchmark
+
+`woodshed --benchmark [tracks] [seconds]` builds a project of generated
+audio (each track with an EQ and a compressor, a reverb bus, a delay bus
+and a compressor on the master) and times the engine on it. A release
+build on a 4-core virtual machine, 16 tracks of 2 minutes (737 MB of audio):
+
+| | |
+|---|---|
+| Opening the audio, streamed | 0.20 s, 59 MB of the program's own memory |
+| Opening the audio, decoded into memory | 0.51 s, 821 MB |
+| Mixdown, 1 thread | 1.13 s (109x real time) |
+| Mixdown, 4 threads | 0.59 s (208x real time) |
+| Mixdown from streamed clips, 4 threads | 0.62 s (199x real time) |
+| Live mixer, per 256-frame block (5.33 ms allowed) | mean 0.038 ms, 99th percentile 0.069 ms, worst 4.3 ms |
+| Blocks over the deadline in a minute of playing | 0 of 11,249 |
+| Building a mixer after an edit / swapping it in | 0.98 ms / 0.04 ms |
+
+Streamed files still pass through the system's file cache (709 MB here
+after opening, since drawing the waveforms reads each file once), but that
+memory is the system's to take back, and all the mixdowns are
+sample-for-sample identical. The mixdown gains only 2x from 4 threads
+because the buses, the master and the summing are done on one. The worst
+live block is a one-off stall well above the 99th percentile, most likely
+the machine rather than the mixer; it is the number to watch on a real one.
 
 ## File types
 
@@ -168,7 +217,8 @@ it has its own `Cargo.lock`.
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Edit mode: undo, redo |
 | `Ctrl+R` | Edit mode: record / stop |
 | `M` | Edit mode: show or hide the mixer |
-| `Ctrl+wheel`, `Shift+wheel` | Edit mode: zoom and scroll the timeline |
+| Wheel | Edit mode: over the track names, scroll the tracks; over the ruler or the lanes, scroll the timeline |
+| `Ctrl+wheel`, `Shift+wheel` | Edit mode: zoom the timeline; scroll the tracks from over the lanes |
 | `N` `P` | Next / previous track in the playlist |
 | `B` | Drop a bookmark at the playhead (`Shift+B`: and name it) |
 | `[` `]` | Previous / next bookmark (also `PgUp` / `PgDn`) |
@@ -216,12 +266,23 @@ Reset button appears beside each setting that has been changed.
 - `display.rs` draws the zoomable view; the spectrogram is cached as texture
   tiles at power-of-two zoom levels.
 - `project.rs` is the multitrack project: tracks, clips, buses, VCAs, the
-  pool of decoded audio, and the edits (split, cut, crossfade, in-place
-  processing). `effects.rs` has the effects, `mix.rs` mixes a project down
-  to one track (each track is rendered once and kept until it changes) and
-  freezes tracks, `record.rs` captures the input device, and `edit.rs` is
-  edit mode's timeline, mixer and inspector. The engine always plays a
-  single finished track, which is what lets a project behave like a file.
+  edits (split, cut, crossfade, in-place processing), and the pool of
+  audio the clips play, which is either decoded into memory or
+  memory-mapped from float WAV files. `effects.rs` has the effects, each a
+  processor that keeps its state from one block to the next.
+- `mix.rs` is the mixer, `Live`: built from a project, it mixes any block
+  of it without allocating or locking. The audio engine runs it in 256-frame
+  blocks to play a project being edited; each change builds a new one on
+  the interface thread, which takes over the old one's effect state and
+  fader positions inside the audio lock (a pointer swap) and is glided to
+  over one block. The mixdown runs the same code in large blocks with the
+  tracks divided among threads, so both sound the same. At normal speed
+  the engine plays the live mixer; play mode, other speeds and reverse use
+  the mixdown, which is what lets a project behave like a file.
+- `record.rs` captures every channel of each input device in use, and
+  `edit.rs` is edit mode's timeline, mixer and inspector, with a small
+  queue of background jobs whose results are applied on the interface
+  thread. `bench.rs` is `woodshed --benchmark [tracks] [seconds]`.
 - `app.rs` holds the state, hotkeys, transport bar and bookmark sidebar;
   `session.rs` saves settings, playlists and per-file bookmarks under the
   user data directory.

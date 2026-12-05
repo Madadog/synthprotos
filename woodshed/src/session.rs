@@ -717,6 +717,12 @@ pub struct Settings {
     pub speed_signed: bool,
     /// Milliseconds by which new recordings are moved earlier.
     pub record_latency_ms: f32,
+    /// Play a project's clips from their files rather than load them
+    /// whole. Takes effect when a project is next opened.
+    pub stream_clips: bool,
+    /// Delete audio files in a project's media folder that nothing in the
+    /// project, or its undo history, uses any more.
+    pub clean_media: bool,
     /// When a track ends, play the next one in the playlist.
     pub auto_advance: bool,
     pub sidebar: SidebarTab,
@@ -786,6 +792,8 @@ impl Default for Settings {
             speed_limit: 1.5,
             speed_signed: false,
             record_latency_ms: 0.0,
+            stream_clips: true,
+            clean_media: false,
             auto_advance: true,
             sidebar: SidebarTab::default(),
             x11_on_wayland: true,

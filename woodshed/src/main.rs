@@ -2,6 +2,7 @@
 
 mod analysis;
 mod app;
+mod bench;
 mod display;
 mod edit;
 mod effects;
@@ -25,6 +26,15 @@ pub fn wayland_session_with_x11() -> bool {
 }
 
 fn main() -> eframe::Result {
+    // A hidden command: measure the multitrack engine instead of opening a window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--benchmark") {
+        if let Err(e) = bench::run(&args[1..]) {
+            eprintln!("benchmark failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let files: Vec<_> = std::env::args_os().skip(1).map(std::path::PathBuf::from).collect();
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {

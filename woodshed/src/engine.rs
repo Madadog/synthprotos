@@ -15,6 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
+use crate::mix::{Live, BLOCK};
 use crate::pitch::midi_to_freq;
 use crate::track::Track;
 
@@ -78,6 +79,13 @@ pub struct Engine {
     /// Frames the instrument keeps rendering after the last key is released.
     key_tail: usize,
     key_scratch: [Vec<f32>; 2],
+
+    /// The project being edited, mixed as it plays. Used at normal speed;
+    /// at any other the project's mixdown (the track) is played instead,
+    /// since stretching needs the sound to exist already.
+    live: Option<Live>,
+    live_on: bool,
+    live_block: Vec<[f32; 2]>,
 }
 
 impl Engine {
@@ -117,6 +125,9 @@ impl Engine {
             key_note: None,
             key_tail: 0,
             key_scratch: [Vec::new(), Vec::new()],
+            live: None,
+            live_on: false,
+            live_block: vec![[0.0; 2]; BLOCK],
         }
     }
 
@@ -145,10 +156,49 @@ impl Engine {
         if self.track.as_ref().is_none_or(|t| t.sample_rate != track.sample_rate) {
             return self.set_track(Some(track));
         }
-        self.pos = self.pos.min(track.frames() as f64);
-        self.prev_pos = self.prev_pos.min(track.frames() as f64);
-        self.finished = false;
         self.track = Some(track);
+        self.keep_in_range();
+    }
+
+    fn keep_in_range(&mut self) {
+        self.pos = self.pos.min(self.frames());
+        self.prev_pos = self.prev_pos.min(self.frames());
+        self.finished = false;
+    }
+
+    /// Give the engine a project to mix as it plays (or take it away).
+    /// A mixer already there hands its effects' state to the new one.
+    /// Returns the old mixer, to be disposed of outside the audio lock.
+    pub fn set_live(&mut self, mut live: Option<Live>) -> Option<Live> {
+        if let (Some(new), Some(old)) = (&mut live, &mut self.live) {
+            new.adopt(old);
+        }
+        let old = std::mem::replace(&mut self.live, live);
+        if self.live_active() {
+            self.keep_in_range();
+        }
+        old
+    }
+
+    /// Whether the live mixer is to be used when it can be.
+    pub fn set_live_on(&mut self, on: bool) {
+        if on != self.live_on {
+            self.live_on = on;
+            self.natural = None;
+        }
+    }
+
+    /// Whether what plays is the project mixed on the spot.
+    pub fn live_active(&self) -> bool {
+        self.live_on && (self.speed - 1.0).abs() < 1e-9 && self.live.as_ref().is_some_and(|l| Some(l.sample_rate()) == self.track.as_ref().map(|t| t.sample_rate))
+    }
+
+    /// The level of each channel of the live mixer since last asked.
+    pub fn live_levels(&mut self, into: &mut Vec<(u64, f32)>) {
+        match &mut self.live {
+            Some(live) if self.live_on => live.levels(into),
+            _ => into.clear(),
+        }
     }
 
     pub fn set_output_rate(&mut self, rate: u32) {
@@ -179,7 +229,10 @@ impl Engine {
     }
 
     fn frames(&self) -> f64 {
-        self.track.as_ref().map_or(0.0, |t| t.frames() as f64)
+        match &self.live {
+            Some(live) if self.live_active() => live.frames() as f64,
+            _ => self.track.as_ref().map_or(0.0, |t| t.frames() as f64),
+        }
     }
 
     fn reset_to(&mut self, frame: f64) {
@@ -271,7 +324,7 @@ impl Engine {
     /// and (nearly) zero holds the playhead still.
     pub fn set_speed(&mut self, speed: f64) {
         let speed = speed.clamp(-MAX_SPEED, MAX_SPEED);
-        if (speed < 0.0) != (self.speed < 0.0) {
+        if (speed < 0.0) != (self.speed < 0.0) || (speed == 1.0) != (self.speed == 1.0) {
             // Turning round: the next frame starts afresh, cross-faded.
             self.natural = None;
             self.prev_pos = self.pos;
@@ -325,7 +378,7 @@ impl Engine {
                 }
             }
         }
-        let end = track.frames() as f64;
+        let end = self.frames();
         if if forward { self.pos >= end } else { self.pos <= 0.0 } {
             self.flush_tail();
             self.pos = if forward { end } else { 0.0 };
@@ -334,6 +387,25 @@ impl Engine {
                 self.playing = false;
                 self.finished = true;
             }
+            return;
+        }
+
+        if self.live_active() {
+            // Mix the next block of the project, stopping exactly at the
+            // loop's end or the project's.
+            if self.natural.is_some() {
+                // Coming from the stretcher: let its last frame fade out.
+                return self.flush_tail();
+            }
+            let from = self.pos.round();
+            let stop = self.loop_region.map_or(end, |(_, b)| if from < b.round() { b.round().min(end) } else { end });
+            let n = ((stop - from) as usize).clamp(1, BLOCK);
+            if let Some(live) = &mut self.live {
+                live.process(from as i64, &mut self.live_block[..n], 1);
+            }
+            self.fifo.extend(self.live_block[..n].iter().copied());
+            self.prev_pos = self.pos;
+            self.pos = from + n as f64;
             return;
         }
 
@@ -844,5 +916,56 @@ mod tests {
         assert!((e.position() - 0.5).abs() < 0.01, "position {}", e.position());
         let tail = &out[out.len() - 4800..];
         assert!(tail.iter().all(|x| x.abs() < 1e-6));
+    }
+
+    #[test]
+    fn a_project_plays_live_and_loops_to_the_sample() {
+        use crate::project::{Pool, Project, TrackKind};
+        use std::path::Path;
+        // A ramp, so every output sample tells which frame it came from.
+        let mut project = Project::default();
+        let mut pool = Pool::new(SR);
+        let ramp: Vec<f32> = (0..SR as usize).flat_map(|i| [i as f32 / SR as f32; 2]).collect();
+        pool.insert(Path::new("/ramp.wav"), SR, &ramp, None);
+        let track = project.add_track(TrackKind::Audio);
+        project.add_clip(track, Path::new("/ramp.wav"), 0.0, 1.0).unwrap();
+        let mixdown = crate::mix::render(&project, &pool);
+        let mut engine = Engine::new();
+        engine.set_output_rate(SR);
+        engine.set_track(Some(Arc::new(Track { path: Default::default(), name: String::new(), sample_rate: SR, samples: mixdown })));
+        engine.set_volume(1.0);
+        // The fader is pulled down after the mixdown: only the live mixer knows.
+        project.track_mut(track).unwrap().strip.volume_db = -6.0206;
+        assert!(engine.set_live(Some(Live::build(&project, &pool, None))).is_none());
+        engine.set_live_on(true);
+        assert!(engine.live_active());
+        engine.set_loop(Some((0.25, 0.5)), 0.0);
+        engine.seek(0.25);
+        engine.play();
+        let mut out = vec![0.0f32; SR as usize]; // half a second: twice round the loop
+        engine.render(&mut out, 2);
+        let frame = |i: usize| out[i * 2] * 2.0 * SR as f32;
+        // (The first frames are the resampler's and the fade-in's.)
+        let lag = (1000..1010).map(|i| 12000.0 + i as f32 - frame(i)).fold(0.0f32, f32::max).round() as usize;
+        assert!(lag <= 4, "{lag}");
+        for i in [1000, 5000, 11990, 12010, 20000, 23990] {
+            let expected = 12000 + (i - lag) % 12000;
+            assert!((frame(i) - expected as f32).abs() < 0.6, "frame {i}: {} for {expected}", frame(i));
+        }
+        assert!((engine.position() - 0.25).abs() < 0.01 && engine.is_playing());
+        let mut levels = Vec::new();
+        engine.live_levels(&mut levels);
+        assert!(levels.len() == 2 && (levels[0].1 - 0.25).abs() < 0.01);
+
+        // At another speed the mixdown is played (the fader as it was), and the end is the end.
+        engine.set_loop(None, 0.0);
+        engine.set_speed(2.0);
+        assert!(!engine.live_active());
+        engine.set_speed(1.0);
+        engine.seek(0.99);
+        engine.render(&mut out, 2);
+        assert!(!engine.is_playing() && engine.take_finished());
+        engine.set_live_on(false);
+        assert!(!engine.live_active());
     }
 }

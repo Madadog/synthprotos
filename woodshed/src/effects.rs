@@ -91,70 +91,152 @@ impl Effect {
         }
     }
 
+    /// Run a whole buffer through the effect, starting from silence.
     pub fn process(&self, buf: &mut [Frame], sample_rate: u32) {
+        Processor::new(self, sample_rate).process(buf);
+    }
+}
+
+/// An effect at work on a stream: its settings plus whatever it remembers
+/// from one block to the next (filter state, echoes, reverb tails).
+pub struct Processor {
+    effect: Effect,
+    sample_rate: f32,
+    state: State,
+}
+
+enum State {
+    Gain(f32),
+    /// Filters to run, each with whether it is doing anything.
+    Filters(Vec<(Biquad, bool)>),
+    Compressor { attack: f32, release: f32, makeup: f32, envelope: f32 },
+    Delay { line: Vec<Frame>, at: usize },
+    Reverb(Box<[Tank; 2]>),
+}
+
+impl Processor {
+    pub fn new(effect: &Effect, sample_rate: u32) -> Processor {
         let sr = sample_rate as f32;
-        match *self {
-            Effect::Gain { db } => {
-                let gain = db_to_gain(db);
-                buf.iter_mut().for_each(|f| *f = [f[0] * gain, f[1] * gain]);
-            }
-            Effect::Eq { low_db, mid_db, mid_hz, high_db } => {
-                for (biquad, db) in [
-                    (Biquad::low_shelf(150.0, low_db, sr), low_db),
-                    (Biquad::peak(mid_hz, 0.9, mid_db, sr), mid_db),
-                    (Biquad::high_shelf(6000.0, high_db, sr), high_db),
-                ] {
-                    if db != 0.0 {
-                        biquad.run(buf);
-                    }
+        let state = match *effect {
+            Effect::Gain { .. } => State::Gain(1.0),
+            Effect::Eq { .. } => State::Filters(vec![(Biquad::default(), false); 3]),
+            Effect::Filter { .. } => State::Filters(vec![(Biquad::default(), false); 2]),
+            Effect::Compressor { .. } => State::Compressor { attack: 0.0, release: 0.0, makeup: 1.0, envelope: 0.0 },
+            Effect::Delay { time_ms, .. } => State::Delay { line: vec![[0.0; 2]; delay_frames(time_ms, sr)], at: 0 },
+            Effect::Reverb { .. } => State::Reverb(Box::new([Tank::new(sr, 1.0), Tank::new(sr, 1.03)])),
+        };
+        let mut processor = Processor { effect: *effect, sample_rate: sr, state };
+        processor.configure();
+        processor
+    }
+
+    /// Whether this processor can carry on as `effect` with new settings.
+    pub fn is_kind(&self, effect: &Effect) -> bool {
+        self.effect.name() == effect.name()
+    }
+
+    /// Take new settings, keeping what is ringing. (The effect must be of
+    /// the same kind.)
+    pub fn set(&mut self, effect: &Effect) {
+        if self.effect != *effect {
+            self.effect = *effect;
+            self.configure();
+        }
+    }
+
+    fn configure(&mut self) {
+        let sr = self.sample_rate;
+        match (&mut self.state, self.effect) {
+            (State::Gain(gain), Effect::Gain { db }) => *gain = db_to_gain(db),
+            (State::Filters(filters), Effect::Eq { low_db, mid_db, mid_hz, high_db }) => {
+                filters[0].0.set(Biquad::shelf(150.0, low_db, sr, false));
+                filters[1].0.set(Biquad::peak(mid_hz, 0.9, mid_db, sr));
+                filters[2].0.set(Biquad::shelf(6000.0, high_db, sr, true));
+                for (filter, db) in filters.iter_mut().zip([low_db, mid_db, high_db]) {
+                    filter.1 = db != 0.0;
                 }
             }
-            Effect::Filter { highpass_hz, lowpass_hz } => {
-                if highpass_hz > 20.5 {
-                    Biquad::highpass(highpass_hz, sr).run(buf);
-                }
-                if lowpass_hz < 19999.0 && lowpass_hz < sr * 0.49 {
-                    Biquad::lowpass(lowpass_hz, sr).run(buf);
-                }
+            (State::Filters(filters), Effect::Filter { highpass_hz, lowpass_hz }) => {
+                filters[0].0.set(Biquad::highpass(highpass_hz, sr));
+                filters[0].1 = highpass_hz > 20.5;
+                filters[1].0.set(Biquad::lowpass(lowpass_hz, sr));
+                filters[1].1 = lowpass_hz < 19999.0 && lowpass_hz < sr * 0.49;
             }
-            Effect::Compressor { threshold_db, ratio, attack_ms, release_ms, makeup_db } => {
+            (State::Compressor { attack, release, makeup, .. }, Effect::Compressor { attack_ms, release_ms, makeup_db, .. }) => {
                 let coefficient = |ms: f32| (-1.0 / (ms.max(0.1) * 0.001 * sr)).exp();
-                let (attack, release) = (coefficient(attack_ms), coefficient(release_ms));
-                let makeup = db_to_gain(makeup_db);
-                let mut envelope = 0.0f32;
+                (*attack, *release, *makeup) = (coefficient(attack_ms), coefficient(release_ms), db_to_gain(makeup_db));
+            }
+            (State::Delay { line, at }, Effect::Delay { time_ms, .. }) => {
+                let frames = delay_frames(time_ms, sr);
+                if frames != line.len() {
+                    // A new delay time starts with an empty line.
+                    *line = vec![[0.0; 2]; frames];
+                    *at = 0;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn process(&mut self, buf: &mut [Frame]) {
+        match (&mut self.state, self.effect) {
+            (State::Gain(gain), _) => buf.iter_mut().for_each(|f| *f = [f[0] * *gain, f[1] * *gain]),
+            (State::Filters(filters), _) => filters.iter_mut().filter(|f| f.1).for_each(|f| f.0.run(buf)),
+            (State::Compressor { attack, release, makeup, envelope }, Effect::Compressor { threshold_db, ratio, .. }) => {
+                let slope = 1.0 - 1.0 / ratio.max(1.0);
                 for f in buf.iter_mut() {
                     let level = f[0].abs().max(f[1].abs());
-                    let c = if level > envelope { attack } else { release };
-                    envelope = level + (envelope - level) * c;
+                    let c = if level > *envelope { *attack } else { *release };
+                    *envelope = level + (*envelope - level) * c;
                     let over = 20.0 * envelope.max(1e-6).log10() - threshold_db;
-                    let gain = if over > 0.0 { db_to_gain(-over * (1.0 - 1.0 / ratio.max(1.0))) } else { 1.0 };
-                    *f = [f[0] * gain * makeup, f[1] * gain * makeup];
+                    let gain = if over > 0.0 { db_to_gain(-over * slope) * *makeup } else { *makeup };
+                    *f = [f[0] * gain, f[1] * gain];
                 }
             }
-            Effect::Delay { time_ms, feedback, mix } => {
-                let n = ((time_ms * 0.001 * sr) as usize).max(1);
-                let mut line = vec![[0.0f32; 2]; n];
-                for (i, f) in buf.iter_mut().enumerate() {
-                    let slot = &mut line[i % n];
+            (State::Delay { line, at }, Effect::Delay { feedback, mix, .. }) => {
+                for f in buf.iter_mut() {
+                    let slot = &mut line[*at];
                     let echo = *slot;
                     *slot = [f[0] + echo[0] * feedback, f[1] + echo[1] * feedback];
                     *f = [f[0] + echo[0] * mix, f[1] + echo[1] * mix];
+                    *at = (*at + 1) % line.len();
                 }
             }
-            Effect::Reverb { size, damping, mix } => reverb(buf, sr, size, damping, mix),
+            (State::Reverb(tanks), Effect::Reverb { size, damping, mix }) => {
+                let feedback = 0.7 + 0.28 * size.clamp(0.0, 1.0);
+                let damp = damping.clamp(0.0, 1.0) * 0.6;
+                for (ch, tank) in tanks.iter_mut().enumerate() {
+                    for f in buf.iter_mut() {
+                        f[ch] = f[ch] * (1.0 - mix * 0.5) + tank.next(f[ch], feedback, damp) * mix;
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
 
-/// A second-order filter (the "Audio EQ Cookbook" forms).
+fn delay_frames(time_ms: f32, sr: f32) -> usize {
+    ((time_ms * 0.001 * sr) as usize).max(1)
+}
+
+/// A second-order filter (the "Audio EQ Cookbook" forms) and its state.
+#[derive(Clone, Copy, Default)]
 struct Biquad {
     b: [f32; 3],
     a: [f32; 2],
+    /// Transposed direct form II state, per channel.
+    z: [[f32; 2]; 2],
 }
 
 impl Biquad {
     fn new(b: [f32; 3], a: [f32; 3]) -> Biquad {
-        Biquad { b: b.map(|x| x / a[0]), a: [a[1] / a[0], a[2] / a[0]] }
+        Biquad { b: b.map(|x| x / a[0]), a: [a[1] / a[0], a[2] / a[0]], z: [[0.0; 2]; 2] }
+    }
+
+    /// Take another filter's coefficients, keeping this one's state.
+    fn set(&mut self, other: Biquad) {
+        (self.b, self.a) = (other.b, other.a);
     }
 
     fn angle(hz: f32, sr: f32) -> (f32, f32) {
@@ -195,19 +277,9 @@ impl Biquad {
         Biquad::new(b, a)
     }
 
-    fn low_shelf(hz: f32, db: f32, sr: f32) -> Biquad {
-        Self::shelf(hz, db, sr, false)
-    }
-
-    fn high_shelf(hz: f32, db: f32, sr: f32) -> Biquad {
-        Self::shelf(hz, db, sr, true)
-    }
-
-    fn run(&self, buf: &mut [Frame]) {
-        // Transposed direct form II, one state pair per channel.
-        let mut z = [[0.0f32; 2]; 2];
+    fn run(&mut self, buf: &mut [Frame]) {
         for f in buf.iter_mut() {
-            for (x, z) in f.iter_mut().zip(&mut z) {
+            for (x, z) in f.iter_mut().zip(&mut self.z) {
                 let y = self.b[0] * *x + z[0];
                 z[0] = self.b[1] * *x - self.a[0] * y + z[1];
                 z[1] = self.b[2] * *x - self.a[1] * y;
@@ -217,37 +289,41 @@ impl Biquad {
     }
 }
 
-/// A small Schroeder reverb: four damped comb filters into two all-passes,
-/// with slightly different lengths left and right.
-fn reverb(buf: &mut [Frame], sr: f32, size: f32, damping: f32, mix: f32) {
-    const COMBS: [f32; 4] = [0.0297, 0.0371, 0.0411, 0.0437];
-    const ALLPASSES: [f32; 2] = [0.005, 0.0017];
-    let feedback = 0.7 + 0.28 * size.clamp(0.0, 1.0);
-    let damp = damping.clamp(0.0, 1.0) * 0.6;
-    for ch in 0..2 {
-        let spread = 1.0 + 0.03 * ch as f32;
-        let mut combs: Vec<(Vec<f32>, f32)> =
-            COMBS.iter().map(|s| (vec![0.0; ((s * spread * sr) as usize).max(1)], 0.0)).collect();
-        let mut allpasses: Vec<Vec<f32>> = ALLPASSES.iter().map(|s| vec![0.0; ((s * spread * sr) as usize).max(1)]).collect();
-        for (i, f) in buf.iter_mut().enumerate() {
-            let x = f[ch];
-            let mut wet = 0.0;
-            for (line, low) in &mut combs {
-                let n = line.len();
-                let out = line[i % n];
-                *low = out + (*low - out) * damp;
-                line[i % n] = x + *low * feedback;
-                wet += out;
-            }
-            wet *= 0.25;
-            for line in &mut allpasses {
-                let n = line.len();
-                let delayed = line[i % n];
-                line[i % n] = wet + delayed * 0.5;
-                wet = delayed - wet * 0.5;
-            }
-            f[ch] = x * (1.0 - mix * 0.5) + wet * mix;
+/// One channel of a small Schroeder reverb: four damped comb filters into
+/// two all-passes. `spread` lengthens the lines a little, to differ
+/// between left and right.
+struct Tank {
+    /// Each comb: its line, where it is in it, and its damping filter's state.
+    combs: [(Vec<f32>, usize, f32); 4],
+    allpasses: [(Vec<f32>, usize); 2],
+}
+
+impl Tank {
+    fn new(sr: f32, spread: f32) -> Tank {
+        let line = |seconds: f32| vec![0.0; ((seconds * spread * sr) as usize).max(1)];
+        Tank {
+            combs: [0.0297, 0.0371, 0.0411, 0.0437].map(|s| (line(s), 0, 0.0)),
+            allpasses: [0.005, 0.0017].map(|s| (line(s), 0)),
         }
+    }
+
+    fn next(&mut self, x: f32, feedback: f32, damp: f32) -> f32 {
+        let mut wet = 0.0;
+        for (line, at, low) in &mut self.combs {
+            let out = line[*at];
+            *low = out + (*low - out) * damp;
+            line[*at] = x + *low * feedback;
+            *at = (*at + 1) % line.len();
+            wet += out;
+        }
+        wet *= 0.25;
+        for (line, at) in &mut self.allpasses {
+            let delayed = line[*at];
+            line[*at] = wet + delayed * 0.5;
+            *at = (*at + 1) % line.len();
+            wet = delayed - wet * 0.5;
+        }
+        wet
     }
 }
 
@@ -279,6 +355,26 @@ mod tests {
         assert!((level(eq, 1000.0) + 9.0).abs() < 1.0, "mid {}", level(eq, 1000.0));
         assert!((level(eq, 16000.0) - 3.0).abs() < 1.0, "high {}", level(eq, 16000.0));
         assert!((level(Effect::Gain { db: -6.0 }, 440.0) + 6.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn processing_in_blocks_matches_one_pass_and_settings_change_live() {
+        for effect in Effect::KINDS {
+            let mut whole = sine(300.0, 0.8, 20000);
+            effect.process(&mut whole, 48000);
+            let mut blocks = sine(300.0, 0.8, 20000);
+            let mut processor = Processor::new(&effect, 48000);
+            blocks.chunks_mut(257).for_each(|block| processor.process(block));
+            assert_eq!(whole, blocks, "{}", effect.name());
+        }
+        // Turning a gain down mid-stream takes effect without a restart.
+        let mut processor = Processor::new(&Effect::Gain { db: 0.0 }, 48000);
+        let mut buf = [[1.0; 2]; 4];
+        processor.process(&mut buf[..2]);
+        assert!(processor.is_kind(&Effect::Gain { db: -6.0 }) && !processor.is_kind(&Effect::KINDS[0]));
+        processor.set(&Effect::Gain { db: -20.0 });
+        processor.process(&mut buf[2..]);
+        assert!(buf[1][0] == 1.0 && (buf[3][0] - 0.1).abs() < 1e-6);
     }
 
     #[test]

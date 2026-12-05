@@ -9,7 +9,7 @@ use realfft::RealFftPlanner;
 
 use crate::pitch::midi_to_freq;
 use crate::session::{Analysis, Channel};
-use crate::track::Track;
+use crate::track::{Frames, Track};
 
 // ---------------------------------------------------------------- waveform
 
@@ -23,18 +23,22 @@ pub struct Peaks {
 impl Peaks {
     const BASE: usize = 64;
 
-    pub fn build(track: &Track) -> Peaks {
-        let channels = Channel::ALL.map(|channel| {
-            let base: Vec<[f32; 2]> = track
-                .samples
-                .chunks(Self::BASE * 2)
-                .map(|block| {
-                    block.chunks_exact(2).fold([f32::MAX, f32::MIN], |[lo, hi], f| {
-                        let v = channel.of(f[0], f[1]);
-                        [lo.min(v), hi.max(v)]
-                    })
-                })
-                .collect();
+    pub fn build<T: Frames + ?Sized>(audio: &T) -> Peaks {
+        let frames = audio.frames();
+        // One pass over the audio fills the finest level of all four.
+        let mut base: [Vec<[f32; 2]>; 4] = std::array::from_fn(|_| Vec::with_capacity(frames.div_ceil(Self::BASE)));
+        for block in 0..frames.div_ceil(Self::BASE) {
+            let mut ranges = [[f32::MAX, f32::MIN]; 4];
+            for i in block * Self::BASE..((block + 1) * Self::BASE).min(frames) {
+                let [left, right] = audio.stereo(i as i64);
+                for (range, channel) in ranges.iter_mut().zip(Channel::ALL) {
+                    let v = channel.of(left, right);
+                    *range = [range[0].min(v), range[1].max(v)];
+                }
+            }
+            base.iter_mut().zip(ranges).for_each(|(level, range)| level.push(range));
+        }
+        let channels = base.map(|base| {
             let mut levels = vec![base];
             while levels.last().unwrap().len() > 64 {
                 let next = levels
@@ -51,8 +55,8 @@ impl Peaks {
     }
 
     /// (min, max) of a channel over frames `[a, b)`.
-    pub fn range(&self, track: &Track, channel: Channel, a: f64, b: f64) -> (f32, f32) {
-        let n = track.frames() as i64;
+    pub fn range<T: Frames + ?Sized>(&self, audio: &T, channel: Channel, a: f64, b: f64) -> (f32, f32) {
+        let n = audio.frames() as i64;
         let a = (a.floor() as i64).clamp(0, n);
         let b = (b.ceil() as i64).clamp(a, n);
         if a == b {
@@ -61,7 +65,8 @@ impl Peaks {
         let len = (b - a) as usize;
         if len < Self::BASE * 2 {
             return (a..b).fold((f32::MAX, f32::MIN), |(lo, hi), i| {
-                let v = track.channel(i, channel);
+                let [left, right] = audio.stereo(i);
+                let v = channel.of(left, right);
                 (lo.min(v), hi.max(v))
             });
         }
@@ -493,9 +498,9 @@ mod tests {
     #[test]
     fn peaks_match_brute_force() {
         let track = sine(3.0, 0.8, 4.0, 8000);
-        let peaks = Peaks::build(&track);
+        let peaks = Peaks::build(&*track);
         for (a, b) in [(0.0, 32000.0), (100.0, 150.0), (1234.0, 9000.0), (31000.0, 40000.0), (5.5, 5.6)] {
-            let (lo, hi) = peaks.range(&track, Channel::Mix, a, b);
+            let (lo, hi) = peaks.range(&*track, Channel::Mix, a, b);
             let (ia, ib) = (a.floor() as i64, (b.ceil() as i64).min(32000));
             let want_lo = (ia..ib).map(|i| track.mono(i)).fold(f32::MAX, f32::min);
             let want_hi = (ia..ib).map(|i| track.mono(i)).fold(f32::MIN, f32::max);
