@@ -25,6 +25,11 @@ pub struct Meta {
 
 /// Read a file's tags and duration without decoding it.
 pub fn read(path: &Path) -> Meta {
+    if crate::project::is_project(path) {
+        // A project is as long as its mixdown.
+        let duration = crate::project::Project::load(path).ok().map(|p| crate::mix::length(&p));
+        return Meta { duration, unreadable: duration.is_none(), ..Meta::default() };
+    }
     if crate::midi::is_midi(path) {
         let duration = crate::midi::duration(path);
         return Meta { duration, unreadable: duration.is_none(), ..Meta::default() };

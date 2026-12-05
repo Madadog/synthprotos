@@ -715,6 +715,8 @@ pub struct Settings {
     /// The speed control runs from minus the limit to plus it, through
     /// zero, so it can turn playback round by itself.
     pub speed_signed: bool,
+    /// Milliseconds by which new recordings are moved earlier.
+    pub record_latency_ms: f32,
     /// When a track ends, play the next one in the playlist.
     pub auto_advance: bool,
     pub sidebar: SidebarTab,
@@ -783,6 +785,7 @@ impl Default for Settings {
             keep_pitch: true,
             speed_limit: 1.5,
             speed_signed: false,
+            record_latency_ms: 0.0,
             auto_advance: true,
             sidebar: SidebarTab::default(),
             x11_on_wayland: true,

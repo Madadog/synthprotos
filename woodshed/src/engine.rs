@@ -139,6 +139,18 @@ impl Engine {
         self.reset_to(0.0);
     }
 
+    /// Swap in a new version of the track being played (a project mixed
+    /// down again) without disturbing the transport.
+    pub fn replace_track(&mut self, track: Arc<Track>) {
+        if self.track.as_ref().is_none_or(|t| t.sample_rate != track.sample_rate) {
+            return self.set_track(Some(track));
+        }
+        self.pos = self.pos.min(track.frames() as f64);
+        self.prev_pos = self.prev_pos.min(track.frames() as f64);
+        self.finished = false;
+        self.track = Some(track);
+    }
+
     pub fn set_output_rate(&mut self, rate: u32) {
         self.out_rate = rate as f64;
         self.rebuild_key_synth();

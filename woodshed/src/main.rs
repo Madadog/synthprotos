@@ -3,11 +3,16 @@
 mod analysis;
 mod app;
 mod display;
+mod edit;
+mod effects;
 mod engine;
 mod metadata;
 mod midi;
+mod mix;
 mod pitch;
 mod playlist_io;
+mod project;
+mod record;
 mod session;
 mod track;
 

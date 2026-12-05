@@ -80,6 +80,47 @@ the hard bar, and read the notes off a pitch-axis spectrogram.
 - **Preferences** (`Ctrl+,`): playback behaviour, seek steps, playhead
   following, interface size, spectrogram theme and range.
 
+## Projects: play mode and edit mode
+
+Woodshed is also a multitrack recorder. A project is a small `.woodshed`
+file that opens like any other music file: in **play mode** it is simply its
+mixdown, with the same waveform, spectrogram, loops, bookmarks and playlist
+entries as a recording. **Edit mode** (`E`, or the Play / Edit switch) shows
+what it is made of.
+
+- **Starting one**: "Make a project from this file" in edit mode puts the
+  open file on the first track of a new project beside it; "New project…"
+  starts an empty one; or name a `.woodshed` file that does not exist yet on
+  the command line.
+- **Tracks and clips**: add audio and MIDI tracks, then drop files on a
+  track (or use "Add clip…"). Drag a clip to move it, also between tracks;
+  drag its edges to trim; drag the squares at its top corners for fades. `S`
+  splits at the playhead, `Delete` removes the clip, or with no clip
+  selected cuts the loop selection out of the track, `Ctrl+D` duplicates,
+  and `X` crossfades a clip with the ones it overlaps (equal-power or
+  linear). Clips snap to each other and the playhead unless Alt is held.
+- **Recording**: `Ctrl+R` or "Record" records the default input to the armed
+  track from the playhead, while the rest plays. Takes are saved as WAV
+  files in a `.media` folder beside the project. Preferences has a latency
+  setting that moves new takes earlier.
+- **Mixer** (`M`): a strip per track with fader, pan, mute, solo and a level
+  meter; **buses** that tracks can be routed through; **VCAs** that move and
+  mute a group of tracks' faders without the sound passing through them;
+  and the master.
+- **Effects** on any track, bus or the master, edited in the inspector on
+  the right: EQ, high- and low-pass filter, compressor, delay, reverb, gain.
+- **In-place processing** of a clip: normalize, reverse, or any of the
+  effects, written into a new audio file so it costs nothing afterwards.
+- **Freezing** a track (`F` on it) renders its clips and effects to a file
+  that is played instead, and locks them until it is unfrozen.
+- **MIDI tracks** hold MIDI files as clips, played through the SoundFont
+  and shown as a small piano roll. They can be moved, trimmed, split and
+  faded like audio; editing the notes themselves is still to come.
+- Every change is saved to the project file and can be undone
+  (`Ctrl+Z`, `Ctrl+Shift+Z`). The project is mixed down again in the
+  background after each change, so a fader moved during playback is heard a
+  moment later rather than at once.
+
 ## File types
 
 - **Built in**: MP3 (and MP1/MP2), FLAC, WAV, Ogg Vorbis, Opus, AAC/M4A/M4B,
@@ -122,6 +163,12 @@ it has its own `Cargo.lock`.
 | `↑` `↓` | Speed up / slow down by 5% |
 | `T` | Speed keeps pitch (time-stretch) on / off |
 | `R` | Play backwards / forwards |
+| `E` | Play mode / edit mode |
+| `S`, `X`, `Delete`, `Ctrl+D` | Edit mode: split, crossfade, delete, duplicate the clip |
+| `Ctrl+Z`, `Ctrl+Shift+Z` | Edit mode: undo, redo |
+| `Ctrl+R` | Edit mode: record / stop |
+| `M` | Edit mode: show or hide the mixer |
+| `Ctrl+wheel`, `Shift+wheel` | Edit mode: zoom and scroll the timeline |
 | `N` `P` | Next / previous track in the playlist |
 | `B` | Drop a bookmark at the playhead (`Shift+B`: and name it) |
 | `[` `]` | Previous / next bookmark (also `PgUp` / `PgDn`) |
@@ -168,6 +215,13 @@ Reset button appears beside each setting that has been changed.
   table, and sorts by them.
 - `display.rs` draws the zoomable view; the spectrogram is cached as texture
   tiles at power-of-two zoom levels.
+- `project.rs` is the multitrack project: tracks, clips, buses, VCAs, the
+  pool of decoded audio, and the edits (split, cut, crossfade, in-place
+  processing). `effects.rs` has the effects, `mix.rs` mixes a project down
+  to one track (each track is rendered once and kept until it changes) and
+  freezes tracks, `record.rs` captures the input device, and `edit.rs` is
+  edit mode's timeline, mixer and inspector. The engine always plays a
+  single finished track, which is what lets a project behave like a file.
 - `app.rs` holds the state, hotkeys, transport bar and bookmark sidebar;
   `session.rs` saves settings, playlists and per-file bookmarks under the
   user data directory.

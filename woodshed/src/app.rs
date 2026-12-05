@@ -13,7 +13,10 @@ use eframe::egui::{
 
 use crate::analysis::{Job, Peaks, Spectrogram, PITCH_MAX, PITCH_MIN};
 use crate::display::{Drag, Tiles};
+use crate::edit::Editing;
 use crate::engine::{Engine, Output, MAX_SPEED, MIN_SPEED};
+use crate::mix;
+use crate::project::{self, Pool, Project};
 use crate::session::Blend;
 use crate::metadata::{self, Meta, MetaCache, SortColumn};
 use crate::midi::{self, MidiSong};
@@ -45,6 +48,15 @@ enum PlaylistAction {
     Sort(SortColumn),
 }
 
+/// Play mode treats whatever is open as a piece of music to listen to;
+/// edit mode shows a project's tracks, clips and mixer.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Play,
+    Edit,
+}
+
 pub struct Loaded {
     pub track: Arc<Track>,
     pub peaks: Arc<Peaks>,
@@ -62,7 +74,7 @@ pub struct Loaded {
 
 /// What the loading thread hands back: audio, waveform peaks, and for a
 /// MIDI file its notes and whether the built-in tone had to be used.
-type Decoded = (Track, Peaks, Option<(MidiSong, bool)>);
+type Decoded = (Track, Peaks, Option<(MidiSong, bool)>, Option<Editing>);
 
 struct Loading {
     name: String,
@@ -79,7 +91,7 @@ pub struct View {
 }
 
 pub struct App {
-    engine: Arc<Mutex<Engine>>,
+    pub(crate) engine: Arc<Mutex<Engine>>,
     output: Output,
     pub settings: Settings,
     pub session: Session,
@@ -88,7 +100,14 @@ pub struct App {
     saved_settings: String,
     pub loaded: Option<Loaded>,
     loading: Option<Loading>,
-    error: Option<String>,
+    pub(crate) error: Option<String>,
+    pub mode: Mode,
+    /// The project behind the open file, if it is one.
+    pub edit: Option<Editing>,
+    /// Go to edit mode once the file being loaded is open.
+    pub(crate) enter_edit: bool,
+    clip_dialog: Option<Receiver<Option<Vec<PathBuf>>>>,
+    project_dialog: Option<Receiver<Option<PathBuf>>>,
     dialog: Option<Receiver<Option<PathBuf>>>,
     /// Pending "add files to the playlist" dialog.
     add_dialog: Option<Receiver<Option<Vec<PathBuf>>>>,
@@ -132,7 +151,7 @@ pub struct App {
     settings_height: f32,
 
     /// The SoundFont for MIDI files and (optionally) the piano.
-    soundfont: Option<Arc<rustysynth::SoundFont>>,
+    pub(crate) soundfont: Option<Arc<rustysynth::SoundFont>>,
     soundfont_loading: Option<Receiver<Result<Arc<rustysynth::SoundFont>, String>>>,
     soundfont_error: Option<String>,
     soundfont_dialog: Option<Receiver<Option<PathBuf>>>,
@@ -161,6 +180,11 @@ impl App {
             loaded: None,
             loading: None,
             error: None,
+            mode: Mode::Play,
+            edit: None,
+            enter_edit: false,
+            clip_dialog: None,
+            project_dialog: None,
             dialog: None,
             add_dialog: None,
             library: Library::load(),
@@ -285,7 +309,8 @@ impl App {
         true
     }
 
-    fn open(&mut self, path: &Path, ctx: &egui::Context) {
+    pub(crate) fn open(&mut self, path: &Path, ctx: &egui::Context) {
+        self.stop_recording();
         let path = &absolute(path);
         self.current_path = Some(path.clone());
         let progress = Arc::new(AtomicU32::new(0));
@@ -293,12 +318,14 @@ impl App {
         let (path_buf, thread_progress, ctx) = (path.to_path_buf(), progress.clone(), ctx.clone());
         let font = self.soundfont.clone();
         std::thread::spawn(move || {
-            let result = if midi::is_midi(&path_buf) {
-                midi::load(&path_buf, font.as_ref(), &thread_progress).map(|(track, song)| (track, Some((song, font.is_none()))))
+            let result = if project::is_project(&path_buf) {
+                load_project(&path_buf, font.as_ref(), &thread_progress).map(|(track, edit)| (track, None, Some(edit)))
+            } else if midi::is_midi(&path_buf) {
+                midi::load(&path_buf, font.as_ref(), &thread_progress).map(|(track, song)| (track, Some((song, font.is_none())), None))
             } else {
-                track::decode(&path_buf, &thread_progress).map(|track| (track, None))
+                track::decode(&path_buf, &thread_progress).map(|track| (track, None, None))
             };
-            let result = result.map(|(track, song)| (Peaks::build(&track), track, song)).map(|(p, t, s)| (t, p, s));
+            let result = result.map(|(track, song, edit)| (Peaks::build(&track), track, song, edit)).map(|(p, t, s, e)| (t, p, s, e));
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -306,6 +333,42 @@ impl App {
         self.loading = Some(Loading { name, progress, rx });
         self.error = None;
         self.settings.last_dir = path.parent().map(Path::to_path_buf);
+    }
+
+    /// Choose files to put on the timeline as clips.
+    pub(crate) fn clip_dialog(&mut self, ctx: &egui::Context) {
+        if self.clip_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().add_filter("Audio and MIDI", track::AUDIO_EXTENSIONS);
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let _ = tx.send(dialog.pick_files());
+            ctx.request_repaint();
+        });
+        self.clip_dialog = Some(rx);
+    }
+
+    /// Choose where a new, empty project is to be kept.
+    fn new_project_dialog(&mut self, ctx: &egui::Context) {
+        if self.project_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().add_filter("Woodshed project", &[project::EXTENSION]).set_file_name("Untitled.woodshed");
+            if let Some(dir) = dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let _ = tx.send(dialog.save_file());
+            ctx.request_repaint();
+        });
+        self.project_dialog = Some(rx);
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
@@ -316,7 +379,11 @@ impl App {
         let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
-                .add_filter("Audio and playlists", &[track::AUDIO_EXTENSIONS, playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat())
+                .add_filter(
+                    "Audio, projects and playlists",
+                    &[track::AUDIO_EXTENSIONS, &[project::EXTENSION], playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat(),
+                )
+                .add_filter("Projects", &[project::EXTENSION])
                 .add_filter("Audio", track::AUDIO_EXTENSIONS)
                 .add_filter("Playlists and CUE sheets", &[playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat());
             if let Some(dir) = dir {
@@ -336,7 +403,11 @@ impl App {
         let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new()
-                .add_filter("Audio and playlists", &[track::AUDIO_EXTENSIONS, playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat())
+                .add_filter(
+                    "Audio, projects and playlists",
+                    &[track::AUDIO_EXTENSIONS, &[project::EXTENSION], playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat(),
+                )
+                .add_filter("Projects", &[project::EXTENSION])
                 .add_filter("Audio", track::AUDIO_EXTENSIONS)
                 .add_filter("Playlists and CUE sheets", &[playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat());
             if let Some(dir) = dir {
@@ -385,8 +456,16 @@ impl App {
     /// Analyse the open track again after a change to the analysis settings.
     /// What was there stays on show until the new analysis has replaced it.
     fn reanalyse(&mut self, ctx: &egui::Context) {
+        // While a project is being edited the spectrogram is left alone;
+        // back in play mode it is brought up to date with the new mixdown.
+        if self.mode == Mode::Edit {
+            return;
+        }
         let jobs = self.jobs();
         let Some(loaded) = self.loaded.as_mut() else { return };
+        if self.edit.as_mut().is_some_and(|e| std::mem::take(&mut e.stale)) {
+            loaded.jobs.clear();
+        }
         let complete = loaded.spectrograms.iter().all(|s| s.is_complete());
         if loaded.jobs == jobs {
             if complete && !loaded.previous.is_empty() {
@@ -506,7 +585,28 @@ impl App {
                 self.open_files(choice.into_iter().collect(), ctx);
             }
         }
+        if let Some(choice) = self.clip_dialog.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.clip_dialog = None;
+            if let Some(files) = choice {
+                self.settings.last_dir = files.first().and_then(|f| f.parent()).map(Path::to_path_buf);
+                self.add_clips(files, ctx);
+            }
+        }
+        if let Some(choice) = self.project_dialog.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.project_dialog = None;
+            if let Some(path) = choice {
+                self.enter_edit = true;
+                self.open(&path.with_extension(project::EXTENSION), ctx);
+            }
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        // In edit mode, dropped audio lands on the timeline as clips.
+        let as_clips = self.mode == Mode::Edit && self.edit.is_some() && self.loading.is_none();
+        let (clips, dropped): (Vec<PathBuf>, Vec<PathBuf>) =
+            dropped.into_iter().partition(|p| as_clips && !project::is_project(p) && !playlist_io::is_playlist(p) && !playlist_io::is_cue(p));
+        if !clips.is_empty() {
+            self.add_clips(clips.iter().map(|p| absolute(p)).collect(), ctx);
+        }
         self.open_files(dropped, ctx);
         let Some(result) = self.loading.as_ref().and_then(|l| l.rx.try_recv().ok()) else { return };
         self.loading = None;
@@ -515,7 +615,12 @@ impl App {
                 self.error = Some(e);
                 self.autoplay = false;
             }
-            Ok((track, peaks, song)) => {
+            Ok((track, peaks, song, edit)) => {
+                self.edit = edit;
+                // An empty project is there to be filled in.
+                let empty = self.edit.as_ref().is_some_and(|e| e.project.tracks.is_empty());
+                self.mode = if self.edit.is_some() && (std::mem::take(&mut self.enter_edit) || empty) { Mode::Edit } else { Mode::Play };
+                self.enter_edit = false;
                 self.save_session();
                 let had_midi = self.has_midi();
                 if let Some(old) = self.loaded.take() {
@@ -540,7 +645,8 @@ impl App {
                 let jobs = self.jobs();
                 let spectrograms = jobs.iter().map(|job| Self::start_analysis(&track, *job, ctx)).collect();
                 self.view.start = 0.0;
-                self.view.span = track.duration().min(30.0);
+                // An empty project opens on a minute of blank timeline.
+                self.view.span = if self.mode == Mode::Edit { track.duration().clamp(60.0, 300.0) } else { track.duration().min(30.0) };
                 self.tiles = Default::default();
                 self.old_tiles = Default::default();
                 self.pos = 0.0;
@@ -604,6 +710,9 @@ impl App {
     fn toggle_play(&mut self) {
         if self.loaded.is_none() {
             return;
+        }
+        if self.edit.as_ref().is_some_and(|e| e.is_recording()) {
+            return self.stop_recording();
         }
         let mut engine = self.engine.lock().unwrap();
         if engine.is_playing() {
@@ -698,8 +807,17 @@ impl App {
         self.engine.lock().unwrap().set_key(key, self.settings.tone_volume * self.settings.volume);
     }
 
+    /// How far the display can be scrolled and zoomed out: the length of
+    /// the track, or in edit mode some way past the project's last clip.
+    fn view_limit(&self) -> f64 {
+        match (&self.edit, self.mode) {
+            (Some(edit), Mode::Edit) => edit.view_limit(),
+            _ => self.duration(),
+        }
+    }
+
     pub fn clamp_view(&mut self) {
-        let duration = self.duration().max(MIN_SPAN);
+        let duration = self.view_limit().max(MIN_SPAN);
         self.view.span = self.view.span.clamp(MIN_SPAN, duration);
         if self.vertical() {
             // The playhead can sit on the piano edge at either end of the track.
@@ -716,7 +834,7 @@ impl App {
     /// Zoom the timeline by `factor` (> 1 zooms out) keeping `anchor` in place.
     pub fn zoom_time(&mut self, factor: f64, anchor: f64) {
         let rel = (anchor - self.view.start) / self.view.span;
-        self.view.span = (self.view.span * factor).clamp(MIN_SPAN, self.duration().max(MIN_SPAN));
+        self.view.span = (self.view.span * factor).clamp(MIN_SPAN, self.view_limit().max(MIN_SPAN));
         self.view.start = anchor - rel * self.view.span;
         self.clamp_view();
     }
@@ -766,9 +884,15 @@ impl App {
         if ctx.text_edit_focused() {
             return;
         }
+        if self.mode == Mode::Edit {
+            self.edit_hotkeys(ctx);
+        }
         let key = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let shift = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
 
+        if key(Key::E) {
+            self.set_mode(if self.mode == Mode::Edit { Mode::Play } else { Mode::Edit });
+        }
         if key(Key::Space) {
             self.toggle_play();
         }
@@ -867,7 +991,7 @@ impl App {
         }
         if key(Key::Z) {
             self.view.start = 0.0;
-            self.view.span = self.duration();
+            self.view.span = self.view_limit();
             self.clamp_view();
         }
         if key(Key::F1) || shift(Key::Questionmark) || key(Key::Questionmark) || shift(Key::Slash) {
@@ -879,8 +1003,17 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if ui.button("Open…").on_hover_text("Open an audio file or a playlist (Ctrl+O)").clicked() {
+            if ui.button("Open…").on_hover_text("Open an audio file, a project or a playlist (Ctrl+O)").clicked() {
                 self.open_dialog(ui.ctx());
+            }
+            let mut mode = self.mode;
+            ui.selectable_value(&mut mode, Mode::Play, "Play").on_hover_text("Listen, loop and transcribe (E)");
+            ui.selectable_value(&mut mode, Mode::Edit, "Edit").on_hover_text("Tracks, clips, recording and the mixer (E)");
+            if mode != self.mode {
+                self.set_mode(mode);
+            }
+            if self.mode == Mode::Edit && ui.button("New project…").on_hover_text("Start an empty project in a file of your choosing").clicked() {
+                self.new_project_dialog(ui.ctx());
             }
             match (&self.loading, &self.loaded) {
                 (Some(loading), _) => {
@@ -913,10 +1046,12 @@ impl App {
                 if ui.button("Preferences").on_hover_text("Preferences (Ctrl+,)").clicked() {
                     self.show_preferences = !self.show_preferences;
                 }
-                for &mode in ViewMode::choices(self.settings.playlist_view, self.has_midi()).iter().rev() {
-                    ui.selectable_value(&mut self.settings.view, mode, mode.label());
+                if self.mode == Mode::Play {
+                    for &mode in ViewMode::choices(self.settings.playlist_view, self.has_midi()).iter().rev() {
+                        ui.selectable_value(&mut self.settings.view, mode, mode.label());
+                    }
+                    ui.weak("View (V)");
                 }
-                ui.weak("View (V)");
                 if let Some(error) = &self.output.error {
                     ui.colored_label(ui.visuals().warn_fg_color, "No sound").on_hover_text(error);
                 }
@@ -925,6 +1060,9 @@ impl App {
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
+        if self.mode == Mode::Edit && self.edit.is_some() {
+            return self.inspector(ui);
+        }
         ui.add_space(4.0);
         // With the playlist as a view of its own, the sidebar is all bookmarks.
         let tab = if self.settings.playlist_view { SidebarTab::Bookmarks } else { self.settings.sidebar };
@@ -1322,6 +1460,13 @@ impl App {
                          zero plays backwards.\nOff: it starts at 25%, and only the Reverse checkbox turns playback round",
                     );
                     reset_button(ui, &mut settings.speed_signed, defaults.speed_signed);
+                });
+                ui.end_row();
+                ui.label("Recording latency");
+                ui.horizontal(|ui| {
+                    slider(ui, &mut settings.record_latency_ms, defaults.record_latency_ms, |v| egui::Slider::new(v, 0.0..=500.0).step_by(1.0).suffix(" ms"))
+                        .on_hover_text("New recordings are placed this much earlier, to make up for the delay\nbetween hearing the playback and the recording arriving");
+                    reset_button(ui, &mut settings.record_latency_ms, defaults.record_latency_ms);
                 });
                 ui.end_row();
                 ui.label("When a track ends");
@@ -1867,6 +2012,19 @@ impl App {
             ("↑ / ↓", "Speed up / slow down by 5%"),
             ("T", "Speed keeps pitch (time-stretch) on / off"),
             ("R", "Play backwards / forwards"),
+            ("E", "Play mode / edit mode"),
+            ("Edit mode", ""),
+            ("Drag a clip", "Move it, also to another track (Alt: no snapping)"),
+            ("Drag a clip's edge", "Trim it"),
+            ("Drag the squares at a clip's top", "Fade in / fade out"),
+            ("S", "Split at the playhead"),
+            ("X", "Crossfade the selected clip with those it overlaps"),
+            ("Delete", "Delete the clip, or cut the loop selection from the track"),
+            ("Ctrl+D", "Duplicate the clip"),
+            ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),
+            ("Ctrl+R", "Record / stop recording"),
+            ("M", "Show or hide the mixer"),
+            ("Ctrl+wheel, Shift+wheel", "Zoom and scroll the timeline"),
             ("N / P", "Next / previous track in the playlist"),
             ("B", "Drop a bookmark at the playhead (Shift+B: and name it)"),
             ("[ / ]", "Previous / next bookmark (also PgUp / PgDn)"),
@@ -1936,7 +2094,13 @@ impl eframe::App for App {
             self.playing = engine.is_playing();
             finished = engine.take_finished();
         }
-        if finished {
+        // A recording can run on past the end of what there is to play along to.
+        if let Some(pos) = self.edit.as_ref().and_then(|e| e.recording_position()) {
+            self.pos = pos;
+            self.playing = true;
+        } else if finished && self.mode == Mode::Edit {
+            self.playing = false;
+        } else if finished {
             // Move on through the playlist, unless a loop is being rehearsed.
             self.playing = true;
             let advance = self.settings.auto_advance && self.settings.loop_mode == LoopMode::Off && self.session.speed > 0.0;
@@ -1960,6 +2124,13 @@ impl eframe::App for App {
         self.hotkeys(&ctx);
 
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
+        if self.mode == Mode::Edit && self.edit.as_ref().is_some_and(|e| e.show_mixer) {
+            egui::Panel::bottom("mixer").show(ui, |ui| {
+                ui.add_space(4.0);
+                self.mixer(ui);
+                ui.add_space(2.0);
+            });
+        }
         if !self.fullscreen {
             egui::Panel::top("top").show(ui, |ui| {
                 ui.add_space(3.0);
@@ -1969,7 +2140,9 @@ impl eframe::App for App {
             egui::Panel::right("sidebar").default_size(260.0).size_range(200.0..=420.0).show(ui, |ui| self.sidebar(ui));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            if self.settings.view == ViewMode::Playlist {
+            if self.mode == Mode::Edit && self.loading.is_none() {
+                self.edit_view(ui);
+            } else if self.settings.view == ViewMode::Playlist {
                 self.playlist_table(ui);
             } else if self.loaded.is_some() && self.loading.is_none() {
                 self.display(ui);
@@ -1991,6 +2164,7 @@ impl eframe::App for App {
         if self.loaded.is_some() && self.settings.clamp_speed(self.session.speed) != self.session.speed {
             self.set_speed(self.session.speed);
         }
+        self.settle_project(&ctx);
         self.reanalyse(&ctx);
         self.follow_playhead(now);
         let region = self.loop_region();
@@ -2023,6 +2197,25 @@ impl eframe::App for App {
     }
 }
 
+/// Open a project: read it (a path that does not exist yet starts an
+/// empty one), load the audio it uses, and mix it down to a track.
+fn load_project(path: &Path, font: Option<&Arc<rustysynth::SoundFont>>, progress: &AtomicU32) -> Result<(Track, Editing), String> {
+    let project = if path.exists() {
+        Project::load(path)?
+    } else {
+        let new = Project::default();
+        new.save(path)?;
+        new
+    };
+    let mut pool = Pool::new(project.sample_rate);
+    pool.load_all(&project, font, progress);
+    let mut cache = mix::Cache::default();
+    let samples = mix::render(&project, &pool, &mut cache);
+    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Untitled".into());
+    let track = Track { path: path.to_path_buf(), name, sample_rate: project.sample_rate, samples };
+    Ok((track, Editing::new(project, pool, cache, path.to_path_buf())))
+}
+
 #[derive(Clone, Copy)]
 enum Icon {
     Play,
@@ -2041,7 +2234,7 @@ fn double_clicked(ui: &Ui, response: &egui::Response) -> bool {
 }
 
 /// A slider that goes back to `default` when double-clicked.
-fn slider<T: egui::emath::Numeric>(
+pub(crate) fn slider<T: egui::emath::Numeric>(
     ui: &mut Ui,
     value: &mut T,
     default: T,
