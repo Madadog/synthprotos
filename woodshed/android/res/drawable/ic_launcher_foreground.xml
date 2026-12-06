@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A waveform over a strip of piano keys, inside the adaptive icon's
+     66dp safe zone (of 108). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- keys -->
+    <path android:fillColor="#ECE7DC"
+        android:pathData="M27,62h54v17a2,2 0 0 1 -2,2h-50a2,2 0 0 1 -2,-2z" />
+    <path android:fillColor="#1B1D22"
+        android:pathData="M34,62h4v11h-4z M44,62h4v11h-4z M60,62h4v11h-4z M70,62h4v11h-4z M41.5,73h1v8h-1z M53.5,62h1v19h-1z M65.5,73h1v8h-1z" />
+    <!-- waveform -->
+    <path android:strokeColor="#F2A93B" android:strokeWidth="3" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M27,45 L33,45 L36,36 L40,54 L44,30 L48,58 L52,38 L56,50 L60,33 L64,55 L68,40 L72,49 L75,45 L81,45" />
+</vector>

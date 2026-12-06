@@ -1,0 +1,60 @@
+name: Woodshed Android APK
+
+on:
+  push:
+    paths: ["woodshed/**", ".github/workflows/woodshed-android.yml"]
+  pull_request:
+    paths: ["woodshed/**", ".github/workflows/woodshed-android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, Android target)
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-linux-android
+          rustup default stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            woodshed/target
+          key: woodshed-android-${{ hashFiles('woodshed/Cargo.lock') }}
+
+      # The runner image has the Android SDK; make sure of the parts used.
+      - name: Android SDK packages
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" > /dev/null
+
+      # An optional signing key, so that each build installs as an update of
+      # the last: a base64 keystore in the ANDROID_KEYSTORE secret, with
+      # ANDROID_KEYSTORE_PASS and ANDROID_KEY_ALIAS. Without it the APK is
+      # signed with a throwaway debug key.
+      - name: Signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build APK
+        env:
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" woodshed/android/build-apk.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: woodshed-apk
+          path: woodshed/target/android/woodshed.apk

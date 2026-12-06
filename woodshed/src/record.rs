@@ -102,6 +102,10 @@ pub struct Recorder {
 impl Recorder {
     /// Start recording from the named device, or the default one.
     pub fn start(device: Option<&str>) -> Result<Recorder, String> {
+        #[cfg(target_os = "android")]
+        if !crate::android::microphone_allowed() {
+            return Err("Woodshed needs permission to use the microphone. Allow it, then record again".into());
+        }
         let host = cpal::default_host();
         let device = match device {
             None => host.default_input_device().ok_or("No audio input device found")?,

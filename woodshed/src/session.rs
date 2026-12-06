@@ -968,8 +968,14 @@ impl Library {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn data_dir() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("woodshed"))
+}
+
+#[cfg(target_os = "android")]
+fn data_dir() -> Option<PathBuf> {
+    crate::android::data_dir()
 }
 
 fn session_path(track: &Path) -> Option<PathBuf> {

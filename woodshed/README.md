@@ -1,7 +1,7 @@
 # Woodshed
 
-A desktop music player for transcription and rehearsal, built with
-[egui](https://github.com/emilk/egui). Open a recording, slow it down, loop
+A music player for transcription and rehearsal, for the desktop and
+[Android](#android), built with [egui](https://github.com/emilk/egui). Open a recording, slow it down, loop
 the hard bar, and read the notes off a pitch-axis spectrogram.
 
 - **Zoomable display** of the waveform, a spectrogram, or both, with its own
@@ -201,6 +201,53 @@ with fractional display scaling.
 
 This crate is deliberately not part of the workspace at the repository root:
 it has its own `Cargo.lock`.
+
+## Android
+
+Woodshed also runs on Android phones and tablets (Android 8.0 or later,
+64-bit ARM). It is the same app, drawn the same way, with a few changes for
+touch screens and Android's storage rules:
+
+- **Files**: Android has no file dialog a native app can use, so "Open…",
+  "+ Files…", "Add clip…", saving projects and exporting playlists use a
+  file browser inside the app, with shortcuts to Music, Download, Documents
+  and Recordings. To list your files it needs **All files access**; the
+  browser offers a button that opens that setting (on Android 10 and older,
+  the usual storage permission prompt).
+- **Touch**: drag on the display to scrub, pinch to zoom, and drag with two
+  fingers to pan. Selections that a mouse makes with `Ctrl`+drag are made
+  with the **In** and **Out** buttons beside the loop menu instead, which
+  set the loop's start and end at the playhead (`I` and `O` on a keyboard).
+  Hover hints are not available.
+- **Recording** asks for microphone permission the first time.
+- **No SoundFont is preinstalled**: copy an `.sf2` file to the device and
+  choose it in Preferences to play MIDI files with real instruments.
+- Settings, playlists and per-track sessions are kept in the app's private
+  storage. The app runs in landscape.
+- There is no FFmpeg fallback on Android, so files Symphonia cannot decode
+  will not open.
+
+### Building the APK
+
+`android/build-apk.sh` builds `target/android/woodshed.apk` with nothing but
+the Android SDK and NDK (no Gradle):
+
+```sh
+sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+rustup target add aarch64-linux-android
+ANDROID_HOME=~/Android/Sdk woodshed/android/build-apk.sh
+adb install woodshed/target/android/woodshed.apk
+```
+
+It compiles the library as `libwoodshed.so` for each ABI in `ABIS` (default
+`arm64-v8a`; `x86_64` and `armeabi-v7a` also work, after `rustup target add`
+for each), packages it with the manifest and icon in `android/` as a
+`NativeActivity` app, and signs it. Without a `KEYSTORE` (with
+`KEYSTORE_PASS` and `KEY_ALIAS`) it signs with a debug key made at
+`~/.android/debug.keystore`. Android only installs an update over an app
+signed with the same key, so keep one key for the APKs you share.
+The "Android APK" GitHub workflow runs the same script and keeps the APK as
+a build artifact.
 
 ## Controls
 

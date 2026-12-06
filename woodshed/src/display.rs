@@ -358,6 +358,11 @@ impl App {
                 Drag::Scrub
             };
         }
+        // On a touch screen, a second finger turns the gesture into a pan
+        // (and pinch zoom, below) instead of a scrub or selection.
+        if response.dragged() && ui.input(|i| i.multi_touch().is_some()) {
+            self.drag = Drag::Pan;
+        }
         if response.dragged() {
             let delta = response.drag_delta();
             let t = pointer.map(|p| g.time_at(p).clamp(0.0, duration));

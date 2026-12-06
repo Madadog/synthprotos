@@ -14,6 +14,7 @@ use eframe::egui::{
 use crate::analysis::{Job, Peaks, Spectrogram, PITCH_MAX, PITCH_MIN};
 use crate::display::{Drag, Tiles};
 use crate::edit::Editing;
+use crate::filedialog::FileDialog;
 use crate::engine::{Engine, Output, MAX_SPEED, MIN_SPEED};
 use crate::mix;
 use crate::project::{self, Pool, Project};
@@ -345,17 +346,10 @@ impl App {
         if self.clip_dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().add_filter("Audio and MIDI", track::AUDIO_EXTENSIONS);
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let _ = tx.send(dialog.pick_files());
-            ctx.request_repaint();
-        });
-        self.clip_dialog = Some(rx);
+        let dialog = FileDialog::new("Add clips")
+            .add_filter("Audio and MIDI", track::AUDIO_EXTENSIONS)
+            .set_directory(self.settings.last_dir.clone());
+        self.clip_dialog = Some(dialog.pick_files(ctx));
     }
 
     /// Choose where a new, empty project is to be kept.
@@ -363,86 +357,51 @@ impl App {
         if self.project_dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().add_filter("Woodshed project", &[project::EXTENSION]).set_file_name("Untitled.woodshed");
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let _ = tx.send(dialog.save_file());
-            ctx.request_repaint();
-        });
-        self.project_dialog = Some(rx);
+        let dialog = FileDialog::new("New project")
+            .add_filter("Woodshed project", &[project::EXTENSION])
+            .set_file_name("Untitled.woodshed")
+            .set_directory(self.settings.last_dir.clone());
+        self.project_dialog = Some(dialog.save_file(ctx));
     }
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
         if self.dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter(
-                    "Audio, projects and playlists",
-                    &[track::AUDIO_EXTENSIONS, &[project::EXTENSION], playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat(),
-                )
-                .add_filter("Projects", &[project::EXTENSION])
-                .add_filter("Audio", track::AUDIO_EXTENSIONS)
-                .add_filter("Playlists and CUE sheets", &[playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat());
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let _ = tx.send(dialog.pick_file());
-            ctx.request_repaint();
-        });
-        self.dialog = Some(rx);
+        self.dialog = Some(Self::open_filters(FileDialog::new("Open"), self.settings.last_dir.clone()).pick_file(ctx));
     }
 
     fn add_dialog(&mut self, ctx: &egui::Context) {
         if self.add_dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (dir, ctx) = (self.settings.last_dir.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter(
-                    "Audio, projects and playlists",
-                    &[track::AUDIO_EXTENSIONS, &[project::EXTENSION], playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat(),
-                )
-                .add_filter("Projects", &[project::EXTENSION])
-                .add_filter("Audio", track::AUDIO_EXTENSIONS)
-                .add_filter("Playlists and CUE sheets", &[playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat());
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let _ = tx.send(dialog.pick_files());
-            ctx.request_repaint();
-        });
-        self.add_dialog = Some(rx);
+        self.add_dialog = Some(Self::open_filters(FileDialog::new("Add to playlist"), self.settings.last_dir.clone()).pick_files(ctx));
+    }
+
+    /// The filters of the dialogs that open things.
+    fn open_filters(dialog: FileDialog, dir: Option<PathBuf>) -> FileDialog {
+        dialog
+            .add_filter(
+                "Audio, projects and playlists",
+                &[track::AUDIO_EXTENSIONS, &[project::EXTENSION], playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat(),
+            )
+            .add_filter("Projects", &[project::EXTENSION])
+            .add_filter("Audio", track::AUDIO_EXTENSIONS)
+            .add_filter("Playlists and CUE sheets", &[playlist_io::EXTENSIONS, &[playlist_io::CUE_EXTENSION]].concat())
+            .set_directory(dir)
     }
 
     fn export_dialog(&mut self, ctx: &egui::Context) {
         if self.export_dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let (dir, ctx, name) = (self.settings.last_dir.clone(), ctx.clone(), self.library.playlist().name.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new()
-                .add_filter("M3U playlist", &["m3u8", "m3u"])
-                .add_filter("PLS playlist", &["pls"])
-                .add_filter("XSPF playlist", &["xspf"])
-                .set_file_name(format!("{name}.m3u8"));
-            if let Some(dir) = dir {
-                dialog = dialog.set_directory(dir);
-            }
-            let _ = tx.send(dialog.save_file());
-            ctx.request_repaint();
-        });
-        self.export_dialog = Some(rx);
+        let dialog = FileDialog::new("Export playlist")
+            .add_filter("M3U playlist", &["m3u8", "m3u"])
+            .add_filter("PLS playlist", &["pls"])
+            .add_filter("XSPF playlist", &["xspf"])
+            .set_file_name(format!("{}.m3u8", self.library.playlist().name))
+            .set_directory(self.settings.last_dir.clone());
+        self.export_dialog = Some(dialog.save_file(ctx));
     }
 
     /// What the spectrograms should be computed from: the analysis settings,
@@ -543,13 +502,7 @@ impl App {
         if self.soundfont_dialog.is_some() {
             return;
         }
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(rfd::FileDialog::new().add_filter("SoundFont", &["sf2"]).pick_file());
-            ctx.request_repaint();
-        });
-        self.soundfont_dialog = Some(rx);
+        self.soundfont_dialog = Some(FileDialog::new("Choose a SoundFont").add_filter("SoundFont", &["sf2"]).pick_file(ctx));
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -958,18 +911,10 @@ impl App {
         }
         // Loop in / out points at the playhead.
         if key(Key::I) && self.loaded.is_some() {
-            let end = self.session.selection.map_or(self.duration(), |s| s.1);
-            let end = if end > self.pos { end } else { self.duration() };
-            self.session.selection = Some((self.pos, end));
-            self.settings.loop_mode = LoopMode::Selection;
-            self.touch_session();
+            self.loop_in();
         }
         if key(Key::O) && self.loaded.is_some() {
-            let start = self.session.selection.map_or(0.0, |s| s.0);
-            let start = if start < self.pos { start } else { 0.0 };
-            self.session.selection = Some((start, self.pos));
-            self.settings.loop_mode = LoopMode::Selection;
-            self.touch_session();
+            self.loop_out();
         }
         for (k, step) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {
             if key(k) {
@@ -1889,6 +1834,24 @@ Off: every file is decoded into memory.
         ui.add_space(2.0);
     }
 
+    /// Start the loop selection at the playhead.
+    fn loop_in(&mut self) {
+        let end = self.session.selection.map_or(self.duration(), |s| s.1);
+        let end = if end > self.pos { end } else { self.duration() };
+        self.session.selection = Some((self.pos, end));
+        self.settings.loop_mode = LoopMode::Selection;
+        self.touch_session();
+    }
+
+    /// End the loop selection at the playhead.
+    fn loop_out(&mut self) {
+        let start = self.session.selection.map_or(0.0, |s| s.0);
+        let start = if start < self.pos { start } else { 0.0 };
+        self.session.selection = Some((start, self.pos));
+        self.settings.loop_mode = LoopMode::Selection;
+        self.touch_session();
+    }
+
     fn loop_combo(&mut self, ui: &mut Ui, width: f32) {
         egui::ComboBox::from_id_salt(ui.next_auto_id())
             .width(width)
@@ -1917,6 +1880,7 @@ Off: every file is decoded into memory.
             self.seek_bar(ui, rect, &response);
             ui.label(mono(duration));
         });
+        let narrow = ui.available_width() < 1100.0;
         ui.horizontal(|ui| {
             let enabled = self.loaded.is_some();
             if icon_button(ui, Icon::Previous, enabled).on_hover_text("Previous bookmark ( [ )").clicked() {
@@ -1934,58 +1898,78 @@ Off: every file is decoded into memory.
             ui.separator();
             ui.label("Loop");
             self.loop_combo(ui, 130.0);
-            ui.separator();
-            ui.label("Speed");
-            let signed = self.settings.speed_signed;
-            let limit = self.settings.speed_limit.clamp(1.0, MAX_SPEED) * 100.0;
-            let speed = self.session.speed;
-            let mut percent = if signed { speed * 100.0 } else { speed.abs() * 100.0 };
-            let range = if signed { -limit..=limit } else { MIN_SPEED * 100.0..=limit };
-            let slider = egui::Slider::new(&mut percent, range).step_by(1.0).suffix("%");
-            let hint = if signed {
-                "Playback speed (↑ / ↓); below zero plays backwards. Double-click for normal speed"
-            } else {
-                "Playback speed (↑ / ↓). Double-click for normal speed"
-            };
-            let response = ui.add(slider).on_hover_text(hint);
-            if double_clicked(ui, &response) {
-                self.set_speed(self.normal_speed());
-            } else if response.changed() {
-                self.set_speed(if signed { percent / 100.0 } else { (percent / 100.0).copysign(speed) });
-            }
-            let normal = self.normal_speed();
-            if ui.add_enabled(speed != normal, egui::Button::new("1×")).on_hover_text("Back to normal speed").clicked() {
-                self.set_speed(normal);
-            }
-            let mut reverse = speed < 0.0;
-            if ui.checkbox(&mut reverse, "Reverse").on_hover_text("Play backwards (R)").changed() {
-                self.toggle_reverse();
-            }
-            let mut keep_pitch = self.settings.keep_pitch;
-            let hint = "On: time-stretch, so slowing down keeps the pitch.\n\
-                        Off: plain resampling like a tape machine, so pitch follows speed (T)";
-            if ui.checkbox(&mut keep_pitch, "Keep pitch").on_hover_text(hint).changed() {
-                self.set_keep_pitch(keep_pitch);
-            }
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-                if ui.button(label).on_hover_text("Toggle the full-screen display (F)").clicked() {
-                    self.set_fullscreen(!self.fullscreen, ui.ctx());
+            // Without a keyboard, I and O need buttons of their own.
+            if cfg!(target_os = "android") {
+                if ui.add_enabled(enabled, egui::Button::new("In")).on_hover_text("Start the loop here (I)").clicked() {
+                    self.loop_in();
                 }
+                if ui.add_enabled(enabled, egui::Button::new("Out")).on_hover_text("End the loop here (O)").clicked() {
+                    self.loop_out();
+                }
+            }
+            if !narrow {
                 ui.separator();
-                let slider = egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false);
-                let volume = ui.add(slider);
-                if double_clicked(ui, &volume) {
-                    self.settings.volume = Settings::default().volume;
-                }
-                if volume.changed() || double_clicked(ui, &volume) {
-                    self.engine.lock().unwrap().set_volume(self.settings.volume);
-                }
-                ui.label("Volume");
-            });
+                self.speed_controls(ui);
+            }
         });
+        // A narrow window (a phone) puts speed and volume on a row of their own.
+        if narrow {
+            ui.horizontal(|ui| self.speed_controls(ui));
+        }
         ui.add_space(2.0);
+    }
+
+    /// Speed, direction, pitch, then full screen and volume at the right.
+    fn speed_controls(&mut self, ui: &mut Ui) {
+        ui.label("Speed");
+        let signed = self.settings.speed_signed;
+        let limit = self.settings.speed_limit.clamp(1.0, MAX_SPEED) * 100.0;
+        let speed = self.session.speed;
+        let mut percent = if signed { speed * 100.0 } else { speed.abs() * 100.0 };
+        let range = if signed { -limit..=limit } else { MIN_SPEED * 100.0..=limit };
+        let slider = egui::Slider::new(&mut percent, range).step_by(1.0).suffix("%");
+        let hint = if signed {
+            "Playback speed (↑ / ↓); below zero plays backwards. Double-click for normal speed"
+        } else {
+            "Playback speed (↑ / ↓). Double-click for normal speed"
+        };
+        let response = ui.add(slider).on_hover_text(hint);
+        if double_clicked(ui, &response) {
+            self.set_speed(self.normal_speed());
+        } else if response.changed() {
+            self.set_speed(if signed { percent / 100.0 } else { (percent / 100.0).copysign(speed) });
+        }
+        let normal = self.normal_speed();
+        if ui.add_enabled(speed != normal, egui::Button::new("1×")).on_hover_text("Back to normal speed").clicked() {
+            self.set_speed(normal);
+        }
+        let mut reverse = speed < 0.0;
+        if ui.checkbox(&mut reverse, "Reverse").on_hover_text("Play backwards (R)").changed() {
+            self.toggle_reverse();
+        }
+        let mut keep_pitch = self.settings.keep_pitch;
+        let hint = "On: time-stretch, so slowing down keeps the pitch.\n\
+                    Off: plain resampling like a tape machine, so pitch follows speed (T)";
+        if ui.checkbox(&mut keep_pitch, "Keep pitch").on_hover_text(hint).changed() {
+            self.set_keep_pitch(keep_pitch);
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
+            if ui.button(label).on_hover_text("Toggle the full-screen display (F)").clicked() {
+                self.set_fullscreen(!self.fullscreen, ui.ctx());
+            }
+            ui.separator();
+            let slider = egui::Slider::new(&mut self.settings.volume, 0.0..=1.0).show_value(false);
+            let volume = ui.add(slider);
+            if double_clicked(ui, &volume) {
+                self.settings.volume = Settings::default().volume;
+            }
+            if volume.changed() || double_clicked(ui, &volume) {
+                self.engine.lock().unwrap().set_volume(self.settings.volume);
+            }
+            ui.label("Volume");
+        });
     }
 
     fn seek_bar(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
@@ -2111,6 +2095,33 @@ Off: every file is decoded into memory.
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // On Android the window runs under the status and navigation bars;
+        // the app keeps to the part they leave.
+        #[cfg(target_os = "android")]
+        if let Some(safe) = crate::android::safe_area(ui.ctx()).map(|r| r.intersect(ui.max_rect())) {
+            if safe != ui.max_rect() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(safe), |ui| self.frame(ui));
+                return;
+            }
+        }
+        self.frame(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_recording();
+        if let Some(edit) = &mut self.edit {
+            let _ = edit.close();
+        }
+        self.session_dirty |= self.loaded.is_some();
+        self.save_session();
+        self.save_settings();
+        self.library.save();
+    }
+}
+
+impl App {
+    /// One frame of the whole interface, inside `ui`.
+    fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
         self.poll_background(&ctx);
@@ -2183,6 +2194,7 @@ impl eframe::App for App {
         if self.show_preferences {
             self.preferences_window(&ctx);
         }
+        crate::filedialog::show(&ctx);
         if ctx.zoom_factor() != self.settings.ui_scale {
             ctx.set_zoom_factor(self.settings.ui_scale);
         }
@@ -2216,16 +2228,6 @@ impl eframe::App for App {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_recording();
-        if let Some(edit) = &mut self.edit {
-            let _ = edit.close();
-        }
-        self.session_dirty |= self.loaded.is_some();
-        self.save_session();
-        self.save_settings();
-        self.library.save();
-    }
 }
 
 /// Open a project: read it (a path that does not exist yet starts an
