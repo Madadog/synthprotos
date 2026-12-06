@@ -109,7 +109,18 @@ what it is made of.
 - **Mixer** (`M`): a strip per track with fader, pan, mute, solo and a level
   meter; **buses** that tracks can be routed through; **VCAs** that move and
   mute a group of tracks' faders without the sound passing through them;
-  and the master.
+  and the master. Click its title bar (or press `M`) to fold it down to that
+  bar, leaving the room to the tracks.
+- **Track height**: make the tracks taller to see clips in more detail, or
+  shorter to fit more of them: `Ctrl+wheel` (or a pinch) over the track
+  names, `Alt+wheel` over the tracks, the − / + beside "Height" above the
+  names, or drag the lower edge of a track (double-click it for the usual
+  height). All the tracks resize together, and what is under the pointer
+  stays put. Short tracks show only as much of their controls as fits. For
+  tracks of different heights, turn on "Each track its own height" in
+  Preferences: the wheel and the edges then resize just that track (kept
+  per project), while − / + still resize them all. The mixer's state and
+  the height are remembered.
 - **Effects** on any track, bus or the master, edited in the inspector on
   the right: EQ, high- and low-pass filter, compressor, delay, reverb, gain.
 - **In-place processing** of a clip: normalize, reverse, or any of the
@@ -263,9 +274,10 @@ a build artifact.
 | `S`, `X`, `Delete`, `Ctrl+D` | Edit mode: split, crossfade, delete, duplicate the clip |
 | `Ctrl+Z`, `Ctrl+Shift+Z` | Edit mode: undo, redo |
 | `Ctrl+R` | Edit mode: record / stop |
-| `M` | Edit mode: show or hide the mixer |
+| `M` | Edit mode: unfold or fold the mixer |
 | Wheel | Edit mode: over the track names, scroll the tracks; over the ruler or the lanes, scroll the timeline |
-| `Ctrl+wheel`, `Shift+wheel` | Edit mode: zoom the timeline; scroll the tracks from over the lanes |
+| `Ctrl+wheel`, `Shift+wheel` | Edit mode: zoom the timeline (over the track names, resize the tracks); scroll the tracks from over the lanes |
+| `Alt+wheel` | Edit mode: resize the tracks (or with "Each track its own height", the one under the pointer) |
 | `N` `P` | Next / previous track in the playlist |
 | `B` | Drop a bookmark at the playhead (`Shift+B`: and name it) |
 | `[` `]` | Previous / next bookmark (also `PgUp` / `PgDn`) |

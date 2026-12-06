@@ -25,7 +25,10 @@ use crate::session::{Channel, LoopMode};
 use crate::track::Track;
 
 const HEADER_WIDTH: f32 = 176.0;
-const TRACK_HEIGHT: f32 = 74.0;
+/// A track row's height, by default and at its smallest and largest.
+pub const TRACK_HEIGHT: f32 = 74.0;
+const MIN_TRACK_HEIGHT: f32 = 30.0;
+const MAX_TRACK_HEIGHT: f32 = 320.0;
 const RULER_HEIGHT: f32 = 24.0;
 const GRAB: f32 = 6.0;
 const HANDLE: f32 = 9.0;
@@ -110,10 +113,12 @@ pub struct Editing {
     pub selected: Selected,
     grab: Grab,
     recording: Option<Recording>,
-    pub show_mixer: bool,
     snap: bool,
     /// Where each track's lane was drawn on the last frame.
     lanes: Vec<(u64, Rect)>,
+    /// The track a wheel gesture is resizing, and when it last did, so
+    /// that the gesture stays on it as it shrinks from under the pointer.
+    resizing: Option<(u64, f64)>,
     /// The effect being set up to apply to a clip in place.
     in_place: Effect,
 }
@@ -146,9 +151,9 @@ impl Editing {
             selected: Selected::Master,
             grab: Grab::None,
             recording: None,
-            show_mixer: true,
             snap: true,
             lanes: Vec::new(),
+            resizing: None,
             in_place: Effect::KINDS[0],
         }
     }
@@ -623,6 +628,9 @@ impl App {
         if command(Key::R) {
             self.toggle_recording();
         }
+        if key(Key::M) && self.edit.is_some() {
+            self.settings.mixer_open = !self.settings.mixer_open;
+        }
         let (pos, selection) = (self.pos, self.session.selection);
         let Some(edit) = self.editing() else { return };
         if redo {
@@ -635,9 +643,6 @@ impl App {
                 edit.selected_clip = Some(copy);
             }
         }
-        if key(Key::M) {
-            edit.show_mixer = !edit.show_mixer;
-        }
         if key(Key::S) {
             edit.split_at(pos);
         }
@@ -648,6 +653,68 @@ impl App {
         }
         if key(Key::Delete) || key(Key::Backspace) {
             edit.delete(selection);
+        }
+    }
+
+    /// A track row's height.
+    fn track_height(&self, id: u64) -> f32 {
+        let shared = self.settings.track_height;
+        let own = self.session.track_heights.get(&id).filter(|_| self.settings.independent_track_heights);
+        own.copied().unwrap_or(shared).clamp(MIN_TRACK_HEIGHT, MAX_TRACK_HEIGHT)
+    }
+
+    /// Change the height of one track, if tracks have heights of their own,
+    /// or else of all of them.
+    fn resize_tracks(&mut self, track: Option<u64>, change: impl Fn(f32) -> f32) {
+        let size = |h: f32| change(h).clamp(MIN_TRACK_HEIGHT, MAX_TRACK_HEIGHT);
+        let independent = self.settings.independent_track_heights;
+        match track.filter(|_| independent) {
+            Some(id) => {
+                let height = size(self.track_height(id));
+                self.session.track_heights.insert(id, height);
+                self.touch_session();
+            }
+            None => {
+                self.settings.track_height = size(self.settings.track_height.clamp(MIN_TRACK_HEIGHT, MAX_TRACK_HEIGHT));
+                if independent && !self.session.track_heights.is_empty() {
+                    for height in self.session.track_heights.values_mut() {
+                        *height = size(*height);
+                    }
+                    self.touch_session();
+                }
+            }
+        }
+    }
+
+    /// The mixer's title bar, which folds it away and back.
+    pub fn mixer_header(&mut self, ui: &mut Ui) {
+        let open = self.settings.mixer_open;
+        let row = ui
+            .horizontal(|ui| {
+                let size = vec2(ui.spacing().icon_width, ui.spacing().interact_size.y);
+                let (_, icon) = ui.allocate_exact_size(size, Sense::hover());
+                egui::collapsing_header::paint_default_icon(ui, if open { 1.0 } else { 0.0 }, &icon);
+                ui.label(RichText::new("Mixer").strong());
+                if !open {
+                    if let Some(edit) = &self.edit {
+                        let p = &edit.project;
+                        let mut parts = vec![plural(p.tracks.len(), "track")];
+                        if !p.buses.is_empty() {
+                            parts.push(plural(p.buses.len(), "bus"));
+                        }
+                        if !p.vcas.is_empty() {
+                            parts.push(plural(p.vcas.len(), "VCA"));
+                        }
+                        ui.weak(parts.join(", "));
+                    }
+                }
+                ui.allocate_space(vec2(ui.available_width(), 0.0));
+            })
+            .response;
+        let click = ui.interact(row.rect, ui.scope_id().with("mixer-header"), Sense::click());
+        let hint = if open { "Fold the mixer away (M)" } else { "Show the mixer (M)" };
+        if click.on_hover_text(hint).clicked() {
+            self.settings.mixer_open = !open;
         }
     }
 
@@ -967,22 +1034,32 @@ impl App {
 
         // The wheel scrolls what it is over: the list of tracks over their
         // headers, the timeline over the ruler and the lanes (where Shift
-        // scrolls the tracks instead). Ctrl+wheel zooms the timeline.
+        // scrolls the tracks instead). Ctrl+wheel zooms the timeline, or over
+        // the headers the tracks' height, as does Alt+wheel over the tracks.
         let mut scroll_tracks = 0.0;
+        let mut row_zoom = None;
         if let Some(p) = ui.input(|i| i.pointer.hover_pos()).filter(|p| full.contains(*p)) {
-            let (scroll, zoom, shift) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta() as f64, i.modifiers.shift));
+            let (scroll, zoom, shift, alt) =
+                ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta() as f64, i.modifiers.shift, i.modifiers.alt));
             // (Shift turns the wheel sideways before it gets here.)
             let amount = scroll.x + scroll.y;
             let over_timeline = p.x >= lanes_x.min;
-            if over_timeline && zoom != 1.0 {
-                self.zoom_time(1.0 / zoom, t_of(p.x));
-            }
-            if !over_timeline || (shift && p.y > full.top() + RULER_HEIGHT) {
-                scroll_tracks = amount;
-            } else if amount != 0.0 {
-                self.view.start -= amount as f64 * per_point;
-                self.last_pan = now;
-                self.clamp_view();
+            let over_rows = p.y > full.top() + RULER_HEIGHT;
+            if over_rows && alt && amount != 0.0 {
+                row_zoom = Some(((amount * 0.004).exp(), p.y, None));
+            } else if over_rows && !over_timeline && zoom != 1.0 {
+                row_zoom = Some((zoom as f32, p.y, None));
+            } else {
+                if over_timeline && zoom != 1.0 {
+                    self.zoom_time(1.0 / zoom, t_of(p.x));
+                }
+                if !over_timeline || (shift && over_rows) {
+                    scroll_tracks = amount;
+                } else if amount != 0.0 {
+                    self.view.start -= amount as f64 * per_point;
+                    self.last_pan = now;
+                    self.clamp_view();
+                }
             }
         }
 
@@ -1018,6 +1095,50 @@ impl App {
             painter.with_clip_rect(ruler).vline(x_of(bookmark.time), ruler.y_range(), Stroke::new(1.0, BOOKMARK));
         }
 
+        // Taller or shorter tracks. The buttons in the corner resize them all;
+        // the wheel does too, unless tracks have heights of their own, when it
+        // resizes the one under the pointer. Either way what is under the
+        // pointer (for the buttons, the top of the list) stays put.
+        let corner = Rect::from_min_max(full.min, pos2(lanes_x.min - 2.0, full.top() + RULER_HEIGHT));
+        let rows_top = full.top() + RULER_HEIGHT;
+        let mut all_rows = false;
+        ui.scope_builder(UiBuilder::new().max_rect(corner.shrink2(vec2(8.0, 2.0))), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.weak("Height");
+                let hint = "Every track. Also Ctrl+wheel (or pinch) over the track names, Alt+wheel over the tracks, \
+                            or drag the lower edge of a track";
+                if ui.small_button("−").on_hover_text(format!("Shorter tracks\n{hint}")).clicked() {
+                    (row_zoom, all_rows) = (Some((1.0 / 1.25, rows_top, None)), true);
+                }
+                if ui.small_button("+").on_hover_text(format!("Taller tracks\n{hint}")).clicked() {
+                    (row_zoom, all_rows) = (Some((1.25, rows_top, None)), true);
+                }
+            });
+        });
+        let ids: Vec<u64> = self.edit.as_ref().map(|e| e.project.tracks.iter().map(|t| t.id).collect()).unwrap_or_default();
+        let mut scroll_to = None;
+        let independent = self.settings.independent_track_heights;
+        if let (Some((factor, y, _)), Some(edit)) = (row_zoom, self.edit.as_mut()) {
+            let under = edit.lanes.iter().find(|(_, r)| r.y_range().contains(y)).map(|(id, _)| *id);
+            let held = edit.resizing.filter(|(_, at)| now - at < 0.5).map(|(id, _)| id);
+            let target = if all_rows || !independent { Some(None) } else { held.or(under).map(Some) };
+            edit.resizing = target.flatten().map(|id| (id, now));
+            row_zoom = target.map(|t| (factor, y, t));
+        }
+        if let (Some((factor, y, target)), Some(scroll)) = (row_zoom, self.edit.as_ref().map(|e| e.scroll)) {
+            let old: Vec<f32> = ids.iter().map(|id| self.track_height(*id)).collect();
+            self.resize_tracks(target, |h| h * factor);
+            let new: Vec<f32> = ids.iter().map(|id| self.track_height(*id)).collect();
+            if new != old {
+                let from_top = y - rows_top;
+                scroll_to = Some((moved_point(&old, &new, scroll + from_top) - from_top).max(0.0));
+            }
+        }
+        let heights: Vec<f32> = ids.iter().map(|id| self.track_height(*id)).collect();
+        let mut drag_edge = None;
+        let mut reset_edge = None;
+
         let body = Rect::from_min_max(pos2(full.left(), ruler.bottom()), full.max);
         let (pos, selection) = (self.pos, self.session.selection);
         let mut edit = self.edit.take().unwrap();
@@ -1032,13 +1153,15 @@ impl App {
             // The wheel is dealt with above, so the area itself only has its scroll bar.
             let source = egui::scroll_area::ScrollSource { scroll_bar: true, drag: egui::scroll_area::DragScroll::Never, mouse_wheel: false };
             let mut area = egui::ScrollArea::vertical().auto_shrink(false).scroll_source(source);
-            if scroll_tracks != 0.0 {
+            if let Some(offset) = scroll_to {
+                area = area.vertical_scroll_offset(offset);
+            } else if scroll_tracks != 0.0 {
                 area = area.vertical_scroll_offset((edit.scroll - scroll_tracks).max(0.0));
             }
             let shown = area.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for index in 0..edit.project.tracks.len() {
-                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), TRACK_HEIGHT), Sense::hover());
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), heights[index]), Sense::hover());
                     let header = Rect::from_min_max(row.min, pos2(lanes_x.min - 2.0, row.bottom()));
                     let lane_rect = Rect::from_x_y_ranges(lanes_x, row.y_range());
                     let colour = track_colour(index);
@@ -1055,12 +1178,20 @@ impl App {
                     }
                     let lane = &mut edit.project.tracks[index];
                     let is_frozen = lane.frozen.is_some();
-                    ui.scope_builder(UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 3.0))), |ui| {
+                    // A child that leaves the layout alone: the row allocated above is
+                    // what moves the next track down, however much of it the header fills.
+                    let mut header_ui = ui.new_child(UiBuilder::new().max_rect(header.shrink2(vec2(8.0, 3.0))));
+                    (|ui: &mut Ui| {
                         ui.spacing_mut().item_spacing = vec2(3.0, 2.0);
+                        // A short row shows as many of the header's lines as fit.
+                        let fits = |ui: &Ui| ui.available_height() >= ui.spacing().interact_size.y;
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut lane.strip.name).desired_width(112.0));
                             ui.weak(if lane.kind == TrackKind::Midi { "MIDI" } else { "" });
                         });
+                        if !fits(ui) {
+                            return;
+                        }
                         ui.horizontal(|ui| {
                             toggle(ui, &mut lane.strip.mute, "M", Color32::from_rgb(230, 190, 60), "Mute");
                             toggle(ui, &mut lane.strip.solo, "S", Color32::from_rgb(110, 200, 120), "Solo");
@@ -1077,9 +1208,11 @@ impl App {
                                 remove_track = Some(id);
                             }
                         });
-                        ui.spacing_mut().slider_width = 70.0;
-                        volume_slider(ui, &mut lane.strip.volume_db, false);
-                    });
+                        if fits(ui) {
+                            ui.spacing_mut().slider_width = 70.0;
+                            volume_slider(ui, &mut lane.strip.volume_db, false);
+                        }
+                    })(&mut header_ui);
 
                     // ---- lane
                     let response = ui.interact(lane_rect, ui.scope_id().with(("lane", id)), Sense::click_and_drag());
@@ -1260,6 +1393,19 @@ impl App {
                         painter.text(rect.left_top() + vec2(5.0, 2.0), Align2::LEFT_TOP, "Recording", FontId::proportional(11.0), Color32::WHITE);
                     }
                     painter.vline(x_of(pos), lane_rect.y_range(), Stroke::new(1.5, ACCENT));
+
+                    // ---- the lower edge, dragged to resize (double-click resets)
+                    let edge = Rect::from_x_y_ranges(row.x_range(), row.bottom() - 3.0..=row.bottom() + 1.0);
+                    let handle = ui.interact(edge, ui.scope_id().with(("row-edge", id)), Sense::click_and_drag());
+                    if handle.hovered() || handle.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+                    }
+                    if handle.dragged() {
+                        drag_edge = Some((id, index, handle.drag_delta().y));
+                    }
+                    if handle.double_clicked() {
+                        reset_edge = Some(id);
+                    }
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -1301,6 +1447,21 @@ impl App {
             None => {}
         }
         self.edit = Some(edit);
+        if let Some((id, index, dy)) = drag_edge {
+            // Resizing them all, every row above grows too: share the drag
+            // out, so that the edge being dragged stays under the pointer.
+            let rows = if self.settings.independent_track_heights { 1.0 } else { index as f32 + 1.0 };
+            self.resize_tracks(Some(id), |h| h + dy / rows);
+        }
+        if let Some(id) = reset_edge {
+            if self.settings.independent_track_heights {
+                // Back to the height the tracks share.
+                self.session.track_heights.remove(&id);
+                self.touch_session();
+            } else {
+                self.settings.track_height = TRACK_HEIGHT;
+            }
+        }
         if error.is_some() {
             self.error = error;
         }
@@ -1339,7 +1500,7 @@ impl App {
             }
             if ui.button("+ VCA").on_hover_text("A fader that moves a group of tracks' levels together").clicked() {
                 edit.project.add_vca();
-                edit.show_mixer = true;
+                self.settings.mixer_open = true;
             }
             ui.separator();
             add_clip = ui.button("Add clip…").on_hover_text("Put audio or MIDI files on the selected track at the playhead").clicked();
@@ -1362,7 +1523,7 @@ impl App {
             }
             ui.separator();
             ui.checkbox(&mut edit.snap, "Snap").on_hover_text("Clips snap to each other's edges and the playhead. Hold Alt to drag freely");
-            ui.toggle_value(&mut edit.show_mixer, "Mixer").on_hover_text("Show the mixer (M)");
+            ui.toggle_value(&mut self.settings.mixer_open, "Mixer").on_hover_text("Show or fold away the mixer (M)");
             if let Some(working) = edit.working() {
                 ui.spinner();
                 ui.weak(working);
@@ -1482,5 +1643,45 @@ fn draw_ticks(painter: &egui::Painter, rect: Rect, start: f64, span: f64) {
         painter.vline(x, rect.bottom() - 8.0..=rect.bottom(), Stroke::new(1.0, colour));
         let decimals = if step < 0.1 { 2 } else if step < 1.0 { 1 } else { 0 };
         painter.text(pos2(x + 3.0, rect.bottom() - 5.0), Align2::LEFT_BOTTOM, format_time(t, decimals), FontId::monospace(10.5), colour);
+    }
+}
+
+/// "1 track", "3 buses".
+fn plural(n: usize, noun: &str) -> String {
+    match (n, noun) {
+        (1, _) => format!("1 {noun}"),
+        (_, "bus") => format!("{n} buses"),
+        _ => format!("{n} {noun}s"),
+    }
+}
+
+/// Where a point `y` down a list of rows (a point apart) ends up when the
+/// rows change from the `old` heights to the `new`: at the same fraction of
+/// the same row.
+fn moved_point(old: &[f32], new: &[f32], y: f32) -> f32 {
+    let (mut top_old, mut top_new) = (0.0, 0.0);
+    for (o, n) in old.iter().zip(new) {
+        if y < top_old + o + 1.0 {
+            return top_new + (y - top_old) / (o + 1.0) * (n + 1.0);
+        }
+        top_old += o + 1.0;
+        top_new += n + 1.0;
+    }
+    top_new + (y - top_old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved_point;
+
+    #[test]
+    fn rows_keep_the_point_under_the_pointer() {
+        // The middle of the second row stays the middle of the second row.
+        assert_eq!(moved_point(&[99.0, 99.0, 99.0], &[49.0, 49.0, 49.0], 150.0), 75.0);
+        // Only the second row grows: a point in the first does not move.
+        assert_eq!(moved_point(&[99.0, 99.0], &[99.0, 199.0], 50.0), 50.0);
+        assert_eq!(moved_point(&[99.0, 99.0], &[99.0, 199.0], 150.0), 200.0);
+        // Below the rows, everything moves by what they grew.
+        assert_eq!(moved_point(&[9.0], &[19.0], 30.0), 40.0);
     }
 }

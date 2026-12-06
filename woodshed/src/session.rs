@@ -720,6 +720,14 @@ pub struct Settings {
     /// Play a project's clips from their files rather than load them
     /// whole. Takes effect when a project is next opened.
     pub stream_clips: bool,
+    /// Edit mode: the mixer is unfolded (rather than folded down to its title).
+    pub mixer_open: bool,
+    /// Edit mode: the height of each track's row, in points.
+    pub track_height: f32,
+    /// Edit mode: tracks can each have a height of their own, set by
+    /// zooming over them or dragging their lower edge; otherwise they are
+    /// all `track_height` and resize together.
+    pub independent_track_heights: bool,
     /// Delete audio files in a project's media folder that nothing in the
     /// project, or its undo history, uses any more.
     pub clean_media: bool,
@@ -793,6 +801,9 @@ impl Default for Settings {
             speed_signed: false,
             record_latency_ms: 0.0,
             stream_clips: true,
+            mixer_open: true,
+            track_height: crate::edit::TRACK_HEIGHT,
+            independent_track_heights: false,
             clean_media: false,
             auto_advance: true,
             sidebar: SidebarTab::default(),
@@ -819,11 +830,14 @@ pub struct Session {
     pub next_id: u64,
     pub selection: Option<(f64, f64)>,
     pub speed: f64,
+    /// A project's tracks' own heights, by track id, when tracks are not
+    /// all one height (see `Settings::independent_track_heights`).
+    pub track_heights: std::collections::BTreeMap<u64, f32>,
 }
 
 impl Default for Session {
     fn default() -> Self {
-        Session { bookmarks: Vec::new(), next_id: 1, selection: None, speed: 1.0 }
+        Session { bookmarks: Vec::new(), next_id: 1, selection: None, speed: 1.0, track_heights: Default::default() }
     }
 }
 

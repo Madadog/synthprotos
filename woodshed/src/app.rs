@@ -1422,6 +1422,16 @@ impl App {
                     reset_button(ui, &mut settings.record_latency_ms, defaults.record_latency_ms);
                 });
                 ui.end_row();
+                ui.label("Track height");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut settings.independent_track_heights, "Each track its own height").on_hover_text(
+                        "Off: the tracks in edit mode are all one height, and zooming or dragging an edge resizes them together.\n\
+                         On: Ctrl+wheel over a track's name, Alt+wheel over it, or dragging its lower edge resizes just that track\n\
+                         (remembered per project). The − / + buttons still resize every track",
+                    );
+                    reset_button(ui, &mut settings.independent_track_heights, defaults.independent_track_heights);
+                });
+                ui.end_row();
                 ui.label("Project audio");
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.stream_clips, "Stream clips from disk").on_hover_text(
@@ -2162,11 +2172,20 @@ impl App {
         self.hotkeys(&ctx);
 
         egui::Panel::bottom("transport").show(ui, |ui| self.transport(ui));
-        if self.mode == Mode::Edit && self.edit.as_ref().is_some_and(|e| e.show_mixer) {
-            egui::Panel::bottom("mixer").show(ui, |ui| {
-                ui.add_space(4.0);
-                self.mixer(ui);
-                ui.add_space(2.0);
+        if self.mode == Mode::Edit && self.edit.is_some() {
+            // Folded, the mixer is just its title bar. (Separate panels, so the
+            // height dragged for the open mixer is kept while it is folded.)
+            let panel = if self.settings.mixer_open {
+                egui::Panel::bottom("mixer")
+            } else {
+                egui::Panel::bottom("mixer-folded").resizable(false)
+            };
+            panel.show(ui, |ui| {
+                self.mixer_header(ui);
+                if self.settings.mixer_open {
+                    self.mixer(ui);
+                    ui.add_space(2.0);
+                }
             });
         }
         if !self.fullscreen {
